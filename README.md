@@ -1,9 +1,9 @@
 # Claude Buddy
 
-A voice-first screen helper for Windows that runs on your **Claude membership** (Pro/Max) through
-Claude Code. No API key and no paid API.
+A voice-first screen helper for **Windows and Linux** that runs on your **Claude membership** (Pro/Max)
+through Claude Code. No API key and no paid API.
 
-**Hold Ctrl+Win, ask out loud, let go.** Buddy answers out loud and draws on your screen.
+**Hold Ctrl+Win (Ctrl+Super on Linux), ask out loud, let go.** Buddy answers out loud and draws on your screen.
 
 | You ask | Buddy does |
 |---|---|
@@ -17,9 +17,9 @@ English and Hebrew, both directions. Buddy answers in the language you spoke.
 > Claude Buddy is an independent, open-source project. It is not made by, endorsed by or affiliated
 > with Anthropic. It uses the official Claude Code CLI with your own Claude account.
 
-## Install
+## Install on Windows
 
-1. Download **ClaudeBuddy-Setup-1.0.0.exe** from the
+1. Download **ClaudeBuddy-Setup-1.1.0.exe** from the
    [latest release](https://github.com/shugi12345/claude-buddy/releases/latest) and run it.
    - No administrator rights needed.
    - It installs Python 3.12 if you don't have it, Claude Buddy's components, and the speech model
@@ -40,6 +40,40 @@ delete that folder too if you want them gone.
 
 **From source:** clone the repo and double-click `Install.cmd` (same setup, run in place). To build the
 installer, run `installer\build.cmd` (needs [Inno Setup 6](https://jrsoftware.org/isinfo.php)).
+
+## Install on Linux (Debian / Ubuntu)
+
+Run this in a terminal (or download the release, unpack it and run `./install.sh`):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/shugi12345/claude-buddy/main/install.sh | bash
+```
+
+- Installs for your user only, into `~/.local/share/claude-buddy`, with an app-menu entry and the
+  `claude-buddy` command. It asks for your password once for system packages.
+- It downloads the speech model (about 1.6 GB, plus about 1 GB of GPU add-ons on NVIDIA PCs) and installs
+  [Claude Code](https://docs.claude.com/en/docs/claude-code/setup) if it's missing.
+- **"Full control" (optional, asked during install):** Linux doesn't let normal apps notice keys you hold
+  or move the mouse for you. If you allow it, your user joins the `input` group and gets access to the
+  virtual keyboard/mouse device; log out and in once afterwards. Be aware that any program running as
+  you could then also read keyboard input. Without it, press **Ctrl+Alt+Space** to start talking and
+  again to send (GNOME; on other desktops bind a shortcut to `claude-buddy --talk`), or type in the chat.
+- Uninstall: `~/.local/share/claude-buddy/uninstall.sh`.
+
+**What works where:**
+
+| | X11 session | Wayland (default on Debian 13 GNOME) |
+|---|---|---|
+| Voice, chat, sketch-tab explanations | ✓ | ✓ |
+| Hold-to-talk, shake to stop, take-over | ✓ | ✓ with "full control", otherwise the Ctrl+Alt+Space toggle |
+| Screenshots | ✓ instant | ✓ through the desktop's screenshot service (slower, about 0.5-1 s; GNOME may ask once) |
+| Pointing at the exact button | ✓ | Approximate: apps don't tell Wayland apps where their buttons are |
+| Guide mode noticing your click | ✓ | Notices a click but not where, so it checks the screen to see if the step happened |
+| Do it for me | ✓ | ✓ with "full control"; buttons are pressed through accessibility, so a few may not work |
+
+Tested on Debian 13 with an X11 desktop. The Wayland-specific parts couldn't be tested on a real GNOME
+desktop yet: please report problems in the issues. For tray icons on GNOME, the installer turns on the
+AppIndicator extension.
 
 ## Using it
 
@@ -122,8 +156,15 @@ without asking (its own `%USERPROFILE%\Buddy` folder is always allowed).
   the buttons. Buddy falls back to a screenshot (slower), or asks you to do that step.
 - **It keeps pausing while doing a task:** you moved the mouse, which counts as taking over. Keep your
   hand off the mouse, or say "continue".
-- **Logs:** tray → Open log folder (`claudebuddy.log`, `pcserver.log`, `actions.log`).
-- **Try it without using your plan:** `Start Claude Buddy.cmd --mock` (scripted answers).
+- **Linux: Ctrl+Super does nothing:** you skipped "full control", or haven't logged out and in since.
+  Run the installer again, or use Ctrl+Alt+Space / `claude-buddy --talk`.
+- **Linux: Buddy can't see buttons in Chrome or VS Code:** they only share them when accessibility is on
+  (the installer turns on GNOME's `toolkit-accessibility`; restart those apps once).
+- **Linux: no tray icon on GNOME:** turn on "AppIndicator and KStatusNotifierItem Support" in the
+  Extensions app. Opening Claude Buddy from the app menu again shows its window.
+- **Logs:** tray → Open log folder (`claudebuddy.log`, `pcserver.log`, `actions.log`); on Linux they're
+  in `~/.config/ClaudeBuddy`.
+- **Try it without using your plan:** `Start Claude Buddy.cmd --mock` (Linux: `claude-buddy --mock`).
 
 ## Tests
 

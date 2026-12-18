@@ -124,16 +124,14 @@ def coords_reliable() -> bool:
 
 def _value(e, A) -> str:
     try:
-        t = e.get_text_iface()
-        if t is not None:
-            n = t.get_character_count()
-            return t.get_text(0, min(n, 300)) or ""
+        if e.get_text_iface() is not None:
+            n = A.Text.get_character_count(e)
+            return A.Text.get_text(e, 0, min(n, 300)) or ""
     except Exception:  # noqa: BLE001
         pass
     try:
-        v = e.get_value_iface()
-        if v is not None:
-            return f"{v.get_current_value():g}"
+        if e.get_value_iface() is not None:
+            return f"{A.Value.get_current_value(e):g}"
     except Exception:  # noqa: BLE001
         pass
     return ""
@@ -386,10 +384,10 @@ class Tree:
 
     @staticmethod
     def read_text(n: Node, limit: int) -> str:
+        A = _A()
         try:
-            t = n.elem.get_text_iface()
-            if t is not None:
-                return t.get_text(0, min(t.get_character_count(), limit)) or ""
+            if n.elem.get_text_iface() is not None:
+                return A.Text.get_text(n.elem, 0, min(A.Text.get_character_count(n.elem), limit)) or ""
         except Exception:  # noqa: BLE001
             pass
         return ""

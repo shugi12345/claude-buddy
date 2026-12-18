@@ -48,17 +48,22 @@ class Hooks(QObject):
         self._vx = self._vy = 0.0
         self._pos = None
         self.inject_grace_until = 0.0
-        self.backend = linput.listen_backend()
         self.src = None
+        self.backend = ""
         try:
-            if self.backend == "evdev":
-                self.src = linput.EvdevSource(self._on)
-            elif self.backend == "xrecord":
-                self.src = linput.XRecordSource(self._on)
+            self.backend, self.src = self._make_source()
         except Exception as e:  # noqa: BLE001
-            log.warning("input listener %s failed: %s", self.backend, e)
-            self.backend = ""
+            log.warning("input listener failed: %s", e)
+            self.backend, self.src = "", None
         log.info("global input: %s", self.backend or "none (use the --talk shortcut)")
+
+    def _make_source(self):
+        b = linput.listen_backend()
+        if b == "evdev":
+            return b, linput.EvdevSource(self._on)
+        if b == "xrecord":
+            return b, linput.XRecordSource(self._on)
+        return "", None
 
     @property
     def available(self) -> bool:
@@ -125,7 +130,7 @@ class Hooks(QObject):
             self.takeover.emit("mouse")
 
     def _where(self):
-        if self._pos is not None and self.backend == "xrecord":
+        if self._pos is not None and self.backend in ("xrecord", "eventtap"):
             return self._pos
         if not is_wayland():
             try:

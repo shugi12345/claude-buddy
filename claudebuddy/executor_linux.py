@@ -15,6 +15,7 @@ import time
 
 from . import linput, screen, xwin
 from .atspi_tree import coords_reliable, top_windows, window_process, window_rect, window_title  # noqa: F401
+from .atspi_tree import _A
 from .stepwatch import Settler, small_gray
 
 __all__ = ["ActError", "window_title", "window_rect", "top_windows", "window_process"]
@@ -301,17 +302,18 @@ _ACTION_NAMES = ("click", "press", "activate", "jump", "toggle", "select", "open
 
 
 def _do_action(e) -> str | None:
+    from .atspi_tree import _A
+    A = _A()
     try:
-        a = e.get_action_iface()
-        if a is None:
+        if e.get_action_iface() is None:
             return None
-        names = [(a.get_action_name(i) or "").lower() for i in range(a.get_n_actions())]
+        names = [(A.Action.get_action_name(e, i) or "").lower() for i in range(A.Action.get_n_actions(e))]
         for want in _ACTION_NAMES:
             if want in names:
-                a.do_action(names.index(want))
+                A.Action.do_action(e, names.index(want))
                 return want
         if names:
-            a.do_action(0)
+            A.Action.do_action(e, 0)
             return names[0] or "activate"
     except Exception:  # noqa: BLE001
         return None
@@ -345,7 +347,7 @@ def click_element(node, button="left", double=False, prefer="mouse") -> str:
         mouse_click((l + r) / 2, (t + b) / 2, button, double)
         return "clicked"
     try:
-        node.elem.get_component_iface().grab_focus()
+        _A().Component.grab_focus(node.elem)
         press_keys("shift+f10" if button == "right" else "enter")
         return "focused it and pressed " + ("the menu key" if button == "right" else "Enter")
     except Exception:  # noqa: BLE001
@@ -357,8 +359,9 @@ def set_text(node, text: str, replace: bool = True) -> str:
     if node.password:
         raise ActError("That's a password field - Buddy never types passwords. Ask the user to type it.")
     e = node.elem
+    A = _A()
     try:
-        e.get_component_iface().grab_focus()
+        A.Component.grab_focus(e)
     except Exception:  # noqa: BLE001
         if coords_reliable():
             l, t, r, b = element_alive_rect(node)
@@ -366,8 +369,7 @@ def set_text(node, text: str, replace: bool = True) -> str:
     time.sleep(0.05)
     if replace and "\n" not in text:
         try:
-            ed = e.get_editable_text_iface()
-            if ed is not None and ed.set_text_contents(text):
+            if e.get_editable_text_iface() is not None and A.EditableText.set_text_contents(e, text):
                 return "set"
         except Exception:  # noqa: BLE001
             pass

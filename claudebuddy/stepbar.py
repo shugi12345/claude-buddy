@@ -2,11 +2,14 @@
 Takes clicks but never steals focus from the app you're working in."""
 from __future__ import annotations
 
+import sys
+
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
 
 from . import winutil
+from .plat import phys_scale
 
 CSS = """
 #pill { background: rgba(28,25,23,240); border: 1px solid #d97757; border-radius: 18px; }
@@ -81,6 +84,7 @@ class StepBar(QWidget):
         """Our own window rect in physical pixels, so clicks on it aren't counted as guide actions."""
         if not self.isVisible():
             return None
-        r = winutil.RECT()
-        winutil.user32.GetWindowRect(int(self.winId()), winutil.ctypes.byref(r))
-        return r.left, r.top, r.right, r.bottom
+        if sys.platform == "win32":
+            return winutil.window_rect(int(self.winId()))
+        g, dpr = self.frameGeometry(), phys_scale(self.devicePixelRatioF())
+        return round(g.left() * dpr), round(g.top() * dpr), round((g.right() + 1) * dpr), round((g.bottom() + 1) * dpr)

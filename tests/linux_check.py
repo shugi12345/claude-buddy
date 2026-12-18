@@ -100,6 +100,55 @@ def pcserver():
 
 check("tool server", pcserver)
 
+
+def set_and_click():
+    tree.look()
+    ed = next((n for n in tree.nodes.values() if n.editable), None)
+    r1 = ex.set_text(ed, "replaced text", replace=True) if ed else "no edit field"
+    time.sleep(0.3)
+    txt = tree.read_text(tree.focused(), 200) if tree.focused() else None
+    menu = next((n for n in tree.nodes.values() if n.role == "menu"), None)
+    r2 = ex.click_element(menu) if menu else "no menu"
+    time.sleep(0.5)
+    ch = tree.changes()
+    ex.press_keys("esc")
+    return r1, txt, r2, ch[:200]
+
+
+check("set text + click menu", set_and_click)
+
+
+def hooks():
+    from PySide6.QtCore import QCoreApplication
+    from claudebuddy.hooks import Hooks
+    app = QCoreApplication.instance() or QCoreApplication([])
+    h = Hooks("Ctrl+Super")
+    seen = []
+    h.ptt.connect(seen.append)
+    h.esc.connect(lambda: seen.append("esc"))
+    time.sleep(1.0)
+    inj = linput.injector()
+    for code, down in ((29, True), (125, True)):
+        inj.key_ev(code, down)
+    t_end = time.time() + 0.6
+    while time.time() < t_end:
+        app.processEvents()
+        time.sleep(0.02)
+    for code in (125, 29):
+        inj.key_ev(code, False)
+    inj.key_ev(1, True)
+    inj.key_ev(1, False)
+    t_end = time.time() + 1.0
+    while time.time() < t_end:
+        app.processEvents()
+        time.sleep(0.02)
+    h.close()
+    assert "press" in seen and "release" in seen and "esc" in seen, seen
+    return (h.backend, seen)
+
+
+check("hold-to-talk + Esc hooks", hooks)
+
 if proc:
     proc.kill()
 print("\nSUMMARY:", sum(1 for r in results if r[1]), "passed,", sum(1 for r in results if not r[1]), "failed")

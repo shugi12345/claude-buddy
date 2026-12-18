@@ -6,6 +6,13 @@ import sys
 
 IS_WIN = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
+IS_MAC = sys.platform == "darwin"
+
+
+def phys_scale(dpr: float) -> float:
+    """Our 'physical' coordinates are real pixels on Windows/Linux but points on macOS (what Quartz,
+    accessibility and Qt all use there), so the Qt scale factor doesn't apply on a Mac."""
+    return 1.0 if IS_MAC else dpr
 
 
 def session_type() -> str:

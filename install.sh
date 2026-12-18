@@ -86,7 +86,7 @@ if command -v apt-get >/dev/null; then
   PKGS="python3 python3-venv python3-pip python3-gi gir1.2-atspi-2.0 at-spi2-core python3-evdev python3-xlib
         libportaudio2 libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4 libxcb-keysyms1 libxcb-shape0
         libxcb-xinerama0 libxcb-randr0 libxcb-render-util0 libxcb-image0 libegl1 libgl1 libfontconfig1
-        libdbus-1-3 espeak-ng xclip wl-clipboard fonts-comic-neue curl xdg-utils"
+        libdbus-1-3 espeak-ng xclip wl-clipboard fonts-comic-neue fonts-noto-color-emoji curl xdg-utils"
   case "$DESKTOP" in *gnome*) PKGS="$PKGS gnome-shell-extension-appindicator" ;; esac
   missing=""
   for p in $PKGS; do dpkg -s "$p" >/dev/null 2>&1 || missing="$missing $p"; done

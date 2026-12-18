@@ -9,6 +9,7 @@ from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
 
 from . import winutil
+from .plat import phys_scale
 from .plat import IS_WIN
 from .stepbar import CSS
 
@@ -103,7 +104,7 @@ class DriveBar(QWidget):
             return None
         if IS_WIN:
             return winutil.window_rect(int(self.winId()))
-        g, dpr = self.frameGeometry(), self.devicePixelRatioF()
+        g, dpr = self.frameGeometry(), phys_scale(self.devicePixelRatioF())
         return round(g.left() * dpr), round(g.top() * dpr), round((g.right() + 1) * dpr), round((g.bottom() + 1) * dpr)
 
 

@@ -12,6 +12,7 @@ from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication, QPaint
 from PySide6.QtWidgets import QWidget
 
 from . import winutil
+from .plat import IS_MAC, phys_scale
 
 ACCENT = QColor(217, 119, 87)       # Claude orange
 ACCENT2 = QColor(255, 196, 120)
@@ -21,11 +22,14 @@ INK = QColor(30, 27, 24)
 # ---------------------------------------------------------------- coordinate mapping
 def screen_phys_rect(screen) -> tuple[int, int, int, int]:
     """Physical-pixel rect (l, t, w, h) of a QScreen."""
+    if IS_MAC:
+        g = screen.geometry()
+        return g.x(), g.y(), g.width(), g.height()
     name = screen.name()
     for m in winutil.monitors():
         if m["device"].lower() == name.lower():
             return m["left"], m["top"], m["width"], m["height"]
-    g, dpr = screen.geometry(), screen.devicePixelRatio()
+    g, dpr = screen.geometry(), phys_scale(screen.devicePixelRatio())
     pw, ph = round(g.width() * dpr), round(g.height() * dpr)
     # Qt often names screens by model ("M27Q"); Qt6 keeps each screen's native top-left, so match on that
     mons = winutil.monitors()
@@ -43,7 +47,7 @@ def phys_to_logical(x: float, y: float) -> QPointF:
     for s in QGuiApplication.screens():
         l, t, w, h = screen_phys_rect(s)
         if l <= x < l + w and t <= y < t + h:
-            g, dpr = s.geometry(), s.devicePixelRatio()
+            g, dpr = s.geometry(), phys_scale(s.devicePixelRatio())
             return QPointF(g.x() + (x - l) / dpr, g.y() + (y - t) / dpr)
     return QPointF(x, y)
 
@@ -51,7 +55,7 @@ def phys_to_logical(x: float, y: float) -> QPointF:
 def logical_to_phys(p) -> tuple[float, float]:
     s = QGuiApplication.screenAt(p.toPoint()) or QGuiApplication.primaryScreen()
     l, t, _w, _h = screen_phys_rect(s)
-    g, dpr = s.geometry(), s.devicePixelRatio()
+    g, dpr = s.geometry(), phys_scale(s.devicePixelRatio())
     return l + (p.x() - g.x()) * dpr, t + (p.y() - g.y()) * dpr
 
 
@@ -201,7 +205,7 @@ class OverlayWindow(QWidget):
         self.setScreen(self.scr)
         self.setGeometry(self.scr.geometry())
         self.phys = screen_phys_rect(self.scr)
-        self.dpr = self.scr.devicePixelRatio()
+        self.dpr = phys_scale(self.scr.devicePixelRatio())
 
     def apply_native(self):
         hwnd = int(self.winId())
@@ -374,7 +378,7 @@ class RegionPicker(QWidget):
         self.setScreen(screen)
         self.setGeometry(screen.geometry())
         self.phys = screen_phys_rect(screen)
-        self.dpr = screen.devicePixelRatio()
+        self.dpr = phys_scale(screen.devicePixelRatio())
         self.a = self.b = None
         self.done = False
 

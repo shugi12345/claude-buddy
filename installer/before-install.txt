@@ -1,0 +1,23 @@
+Claude Buddy - a voice-first screen helper for Windows that runs on your Claude membership.
+
+What you need:
+  - Windows 10 or 11 (64-bit)
+  - A Claude Pro or Max membership (claude.ai). No API key and no paid API.
+  - A microphone, and about 4 GB of free disk space
+  - An internet connection during setup
+
+What setup does (no administrator rights needed):
+  1. Copies Claude Buddy to your user folder.
+  2. Installs Python 3.12 if you don't have it (from Microsoft's winget).
+  3. Installs Claude Buddy's components into a private Python environment.
+     On PCs with an NVIDIA graphics card it adds fast speech recognition (about 1 GB).
+  4. Downloads the speech recognition model (about 1.6 GB). Your voice is transcribed on your own PC.
+  5. Installs Claude Code (Anthropic's official command-line tool) if it's missing. Claude Buddy talks
+     to Claude through it, using your membership.
+
+A window shows the progress. The first install takes a few minutes.
+
+After setup: look for the orange icon in the tray. If it asks you to sign in, choose your Claude
+account (Pro/Max), NOT the API Console.
+
+Claude Buddy is an independent project. It is not made by or affiliated with Anthropic.

@@ -1,0 +1,7 @@
+.venv/
+models/
+dist/
+__pycache__/
+*.pyc
+# local working notes (cleaned copies live in docs/)
+PLAN-v*.md

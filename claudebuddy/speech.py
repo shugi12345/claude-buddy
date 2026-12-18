@@ -11,6 +11,7 @@ import asyncio
 import io
 import logging
 import os
+import sys
 import queue
 import tempfile
 import threading
@@ -173,6 +174,8 @@ class SpeechOut(QObject):
         return np.frombuffer(dec.samples.tobytes(), dtype=np.int16), 24000
 
     def _sapi(self, text: str):
+        if sys.platform != "win32":
+            return self._espeak(text)
         import comtypes
         import comtypes.client
         comtypes.CoInitialize()
@@ -207,6 +210,22 @@ class SpeechOut(QObject):
             return data, rate
         finally:
             comtypes.CoUninitialize()
+
+    @staticmethod
+    def _espeak(text: str):
+        """Linux offline voice: espeak-ng (robotic, but works without internet)."""
+        import shutil
+        import subprocess
+        exe = shutil.which("espeak-ng") or shutil.which("espeak")
+        if not exe:
+            raise RuntimeError("no offline voice (install espeak-ng)")
+        p = subprocess.run([exe, "-v", "he" if is_hebrew(text) else "en-us", "-s", "165", "--stdout", text],
+                           capture_output=True, timeout=30)
+        import io
+        with wave.open(io.BytesIO(p.stdout), "rb") as w:
+            rate = w.getframerate()
+            data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+        return data, rate
 
     # ------------------------------------------------------------ player thread
     def _player(self):

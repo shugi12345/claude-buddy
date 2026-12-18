@@ -18,19 +18,25 @@ import sys
 import time
 import traceback
 
-ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+IS_WIN = sys.platform == "win32"
+if IS_WIN:
+    ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from claudebuddy import executor as ex  # noqa: E402
-from claudebuddy import safety  # noqa: E402
+from claudebuddy import safety, screen  # noqa: E402
 from claudebuddy.config import APP_DIR  # noqa: E402
-from claudebuddy.uia_tree import Tree, window_rect  # noqa: E402
+
+if IS_WIN:
+    from claudebuddy import executor as ex  # noqa: E402
+    from claudebuddy.uia_tree import Tree, window_rect  # noqa: E402
+else:
+    from claudebuddy import executor_linux as ex  # noqa: E402
+    from claudebuddy.atspi_tree import Tree, window_rect  # noqa: E402
 
 os.makedirs(APP_DIR, exist_ok=True)
 logging.basicConfig(filename=os.path.join(APP_DIR, "pcserver.log"), level=logging.INFO,
                     format="%(asctime)s %(levelname)s %(message)s", encoding="utf-8")
 log = logging.getLogger("pcserver")
-user32 = ctypes.windll.user32
 OWN_PIDS = tuple(int(p) for p in os.environ.get("BUDDY_PIDS", "").split(",") if p.strip().isdigit())
 
 # ------------------------------------------------------------------ link to the app
@@ -118,41 +124,24 @@ def t_read(args):
     limit = int(args.get("max_chars", 3000))
     if not n:
         return "unknown id - look first"
-    _, m = __import__("claudebuddy.uia_tree", fromlist=["_uia"])._uia()
-    txt = ""
-    try:
-        pat = n.elem.GetCurrentPattern(m.UIA_TextPatternId)
-        if pat:
-            txt = pat.QueryInterface(m.IUIAutomationTextPattern).DocumentRange.GetText(limit)
-    except Exception:  # noqa: BLE001
-        pass
-    if not txt:
-        try:
-            pat = n.elem.GetCurrentPattern(m.UIA_ValuePatternId)
-            if pat:
-                txt = pat.QueryInterface(m.IUIAutomationValuePattern).CurrentValue
-        except Exception:  # noqa: BLE001
-            pass
-    txt = txt or n.name
+    txt = tree.read_text(n, limit) or n.name
     if n.password:
         return "(password field - not readable)"
     return txt[:limit] + (" …(cut)" if len(txt) > limit else "")
 
 
 def t_screenshot(args):
-    import mss
     from PIL import Image
     region = args.get("region", "window")
     max_edge = min(1280, int(args.get("max_edge", 1024)))
-    with mss.mss() as sct:
-        if region == "screen":
-            mon = sct.monitors[0]
-            box = {"left": mon["left"], "top": mon["top"], "width": mon["width"], "height": mon["height"]}
-        else:
-            l, t, r, b = window_rect(user32.GetForegroundWindow())
-            box = {"left": l, "top": t, "width": max(10, r - l), "height": max(10, b - t)}
-        raw = sct.grab(box)
-    img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+    fg = ex.foreground()
+    if region == "screen" or not fg or not (IS_WIN or ex.coords_reliable()):
+        img, (bl, bt) = screen.grab_all()
+        box = {"left": bl, "top": bt}
+    else:
+        l, t, r, b = window_rect(fg)
+        box = {"left": l, "top": t}
+        img = screen.grab_rect(l, t, max(10, r - l), max(10, b - t))
     sc = min(1.0, max_edge / max(img.size))
     if sc < 1:
         img = img.resize((int(img.width * sc), int(img.height * sc)), Image.LANCZOS)
@@ -334,6 +323,8 @@ def _do_step(i, st: dict) -> str:
 
 
 def _focused():
+    if not IS_WIN:
+        return tree.focused(), None
     from claudebuddy.uia_tree import _uia
     ia, m = _uia()
     try:
@@ -347,7 +338,10 @@ def _wait_text_focus(max_s: float):
     end = time.time() + max_s
     while True:
         el, m = _focused()
-        if el is not None:
+        if el is not None and not IS_WIN:
+            if el.editable or el.password:
+                return True, el.name, el.password
+        elif el is not None:
             try:
                 ct = el.CurrentControlType
                 pw = bool(el.CurrentIsPassword)
@@ -365,6 +359,8 @@ def _focused_text():
     el, m = _focused()
     if el is None:
         return None
+    if not IS_WIN:
+        return tree.read_text(el, 20000) if el.editable else None
     try:
         pat = el.GetCurrentPattern(m.UIA_TextPatternId)
         if pat:
@@ -380,7 +376,7 @@ def _focused_text():
 def _focus_is_message() -> bool:
     fid = tree.focus_id
     n = tree.get(fid) if fid else None
-    name = (n.name if n else "") + " " + (ex.window_title(user32.GetForegroundWindow()) or "")
+    name = (n.name if n else "") + " " + (ex.window_title(ex.foreground()) or "")
     return any(w in name.lower() for w in ("message", "reply", "chat", "comment", "tweet", "post", "whatsapp",
                                            "telegram", "discord", "slack", "teams", "mail", "הודעה"))
 

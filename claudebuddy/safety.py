@@ -36,10 +36,14 @@ DESTRUCTIVE_CMDS = re.compile(
     r"Set-ExecutionPolicy|Set-MpPreference|Disable-|bcdedit|shutdown|Restart-Computer|Stop-Computer|"
     r"takeown|icacls|cipher\s+/w|git\s+(push|reset\s+--hard|clean|checkout\s+--|branch\s+-D)|"
     r"Start-Process\s+.*-Verb\s+RunAs|runas|winget\s+(install|uninstall)|choco|scoop\s+(install|uninstall)|"
-    r"pip\s+uninstall|npm\s+(uninstall|publish)|curl\s.*\|\s*(sh|bash|iex)|iwr\s.*\|\s*iex|Invoke-Expression|"
+    r"pip\s+uninstall|npm\s+(uninstall|publish)|apt(-get)?\s+(install|remove|purge|autoremove)|dpkg\s+-[ir]|"
+    r"snap\s+(install|remove)|flatpak\s+(install|uninstall)|systemctl\s+(stop|disable|mask|restart)|"
+    r"chmod\s+-R|chown|crontab\s+-r|truncate|shred|curl\s.*\|\s*(sh|bash|iex)|iwr\s.*\|\s*iex|Invoke-Expression|"
     r"Move-Item|mv\s|Rename-Item|Stop-Process|taskkill|kill\s)\b", re.I)
 NEVER_CMDS = re.compile(r"Set-MpPreference\s+.*-Disable|Disable-WindowsDefender|"
-                        r"vssadmin\s+delete|wevtutil\s+cl|Clear-EventLog", re.I)
+                        r"vssadmin\s+delete|wevtutil\s+cl|Clear-EventLog|"
+                        r"(^|[;&|]\s*)(sudo|su|pkexec|doas)\b|\bdd\s+.*of=/dev/|\bmkfs|rm\s+-[a-z]*r[a-z]*f?\s+/(\s|$)|"
+                        r"ufw\s+disable|setenforce\s+0|iptables\s+-F|journalctl\s+--vacuum|:\(\)\s*\{", re.I)
 
 
 def word_hit(name: str, words: list[str]) -> str | None:

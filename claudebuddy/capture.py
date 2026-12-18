@@ -7,10 +7,9 @@ import math
 import time
 from dataclasses import dataclass, field
 
-import mss
 from PIL import Image
 
-from . import winutil
+from . import screen, winutil
 
 MAX_PIXELS = 1_150_000  # Claude vision sweet spot (~1.15 MP); bigger gets downscaled server-side anyway
 
@@ -53,9 +52,7 @@ def target_size(w: int, h: int, max_edge: int) -> tuple[int, int]:
 def grab(left: int, top: int, width: int, height: int, max_edge: int = 1568, device: str = "") -> Shot:
     if width < 8 or height < 8:
         raise ValueError("The selected area is too small.")
-    with mss.mss() as sct:
-        raw = sct.grab({"left": left, "top": top, "width": width, "height": height})
-        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+    img = screen.grab_rect(left, top, width, height)
     if img.getextrema() == ((0, 0), (0, 0), (0, 0)):
         # Black frame: locked screen, secure desktop (UAC) or DRM-protected video.
         raise RuntimeError("The screenshot came back black (locked screen, a UAC prompt or protected video?).")

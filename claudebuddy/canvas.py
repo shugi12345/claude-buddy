@@ -30,7 +30,7 @@ FILLS = {"primary": QColor(255, 221, 194), "info": QColor(208, 230, 255), "good"
 NOTE = QColor(255, 243, 160)
 CHROME = QColor(36, 33, 30)
 
-HAND = ["Ink Free", "Segoe Print", "Comic Sans MS"]
+HAND = ["Ink Free", "Segoe Print", "Comic Neue", "Comic Sans MS", "Comic Relief"]
 
 
 def _font(size: float, bold=False, hand=True) -> QFont:

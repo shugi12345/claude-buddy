@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.0 - 2026-12-18
+
+- **Linux (Debian/Ubuntu):** new `install.sh` installer (per-user; sudo only for system packages and the
+  optional "full control" permissions) with an app-menu entry, uninstaller and optional autostart.
+  See the README's Linux section for what works on X11 and on Wayland.
+- **Sketch tab:** explanations open in a small floating whiteboard in the corner instead of dimming the
+  whole screen. Drag it, resize it, make it big, replay it; it never takes your keyboard.
+- **Hand-drawn diagrams:** pencil outlines, marker fills and handwriting labels, drawn in as they're
+  spoken; the part being discussed gets circled in orange marker.
+- **Clearer diagrams:** Claude gets concrete rules (one idea per sketch, 3-8 short-labelled boxes, every box
+  connected); the layout picks the direction that fits, makes room for arrow labels and routes arrows
+  around boxes, with backward arrows drawn as side loops.
+- **Simpler chat window:** title, new chat, settings and close; the conversation; a text box.
+
 ## 1.0.0 - 2026-12-18
 
 First public release.

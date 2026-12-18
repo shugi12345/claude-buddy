@@ -476,3 +476,11 @@ kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
 kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
 user32.GetClipboardData.restype = ctypes.c_void_p
 user32.SetClipboardData.argtypes = [wt.UINT, ctypes.c_void_p]
+
+
+def foreground():
+    return user32.GetForegroundWindow()
+
+
+def coords_reliable() -> bool:
+    return True

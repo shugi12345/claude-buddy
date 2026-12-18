@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import shutil
+import sys
 import subprocess
 import threading
 import time
@@ -35,6 +36,13 @@ def find_claude(override: str = "") -> str | None:
         cands.append(w)
     home = os.path.expanduser("~")
     appdata = os.environ.get("APPDATA", os.path.join(home, "AppData", "Roaming"))
+    if sys.platform != "win32":
+        cands += [os.path.join(home, ".local", "bin", "claude"), os.path.join(home, ".claude", "local", "claude"),
+                  "/usr/local/bin/claude", "/usr/bin/claude"]
+        for c in cands:
+            if c and os.path.isfile(c) and os.access(c, os.X_OK):
+                return c
+        return None
     cands += [
         os.path.join(home, ".local", "bin", "claude.exe"),
         os.path.join(appdata, "npm", "claude.cmd"),

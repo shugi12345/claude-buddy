@@ -6,7 +6,6 @@ each step. Uses the user's Claude membership through the Claude Code CLI.
 """
 from __future__ import annotations
 
-import ctypes
 import logging
 import logging.handlers
 import os
@@ -16,13 +15,13 @@ import threading
 import time
 import webbrowser
 
-import mss
 from PySide6.QtCore import QObject, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QGuiApplication, QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from . import __version__, capture, refine, snap, winutil
+from . import __version__, capture, refine, screen, snap, winutil
+from .plat import IS_WIN, popen_flags
 from .audio_in import Recorder
 from .buddy import Buddy
 from .canvas import ExplainCanvas
@@ -43,12 +42,15 @@ from .stepwatch import Settler, StepWatch, Target, small_gray, voice_command
 from .stt import Transcriber
 
 log = logging.getLogger("claudebuddy")
-INSTANCE_KEY = "ClaudeBuddy2-" + os.environ.get("USERNAME", "user")
-V1_KEY = "ClaudeBuddy-" + os.environ.get("USERNAME", "user")
+_USER = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
+INSTANCE_KEY = "ClaudeBuddy2-" + _USER
+V1_KEY = "ClaudeBuddy-" + _USER
 
 
 def _close_v1():
     """An older v1 copy holds the hotkeys and would fight with v2: close it (it's this same app)."""
+    if not IS_WIN:
+        return
     sock = QLocalSocket()
     sock.connectToServer(V1_KEY)
     if not sock.waitForConnected(300):
@@ -61,7 +63,7 @@ def _close_v1():
           f"ForEach-Object {{ Stop-Process -Id $_.ProcessId -Force }}")
     try:
         subprocess.run(["powershell", "-NoProfile", "-Command", ps], timeout=20, capture_output=True,
-                       creationflags=winutil.CREATE_NO_WINDOW)
+                       **popen_flags())
         log.info("closed an older Claude Buddy (v1)")
         time.sleep(0.5)
     except Exception as e:  # noqa: BLE001
@@ -85,12 +87,10 @@ def setup_logging():
 
 
 def active_window_title() -> str:
-    u = ctypes.windll.user32
-    hwnd = u.GetForegroundWindow()
-    n = u.GetWindowTextLengthW(hwnd)
-    buf = ctypes.create_unicode_buffer(n + 1)
-    u.GetWindowTextW(hwnd, buf, n + 1)
-    return buf.value
+    try:
+        return winutil.active_window_title()
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def detect_lang(text: str) -> str:
@@ -225,7 +225,7 @@ class App(QObject):
         self.level_timer.setInterval(33)
         self.level_timer.timeout.connect(self._feed_level)
         self.settle_timer = QTimer(self)
-        self.settle_timer.setInterval(100)
+        self.settle_timer.setInterval(100 if screen.fast() else 600)
         self.settle_timer.timeout.connect(self._settle_tick)
         self.watch_timer = QTimer(self)
         self.watch_timer.setInterval(5000)
@@ -283,7 +283,7 @@ class App(QObject):
         m.addSeparator()
         m.addAction(QAction("Settings…", m, triggered=self.open_settings))
         m.addAction(QAction("Sign in to Claude…", m, triggered=self.sign_in))
-        m.addAction(QAction("Open log folder", m, triggered=lambda: os.startfile(APP_DIR)))
+        m.addAction(QAction("Open log folder", m, triggered=lambda: winutil.open_path(APP_DIR)))
         m.addSeparator()
         m.addAction(QAction("Quit Claude Buddy", m, triggered=self.quit))
         self.tray.setContextMenu(m)
@@ -305,8 +305,21 @@ class App(QObject):
         self.server = QLocalServer(self)
         QLocalServer.removeServer(INSTANCE_KEY)
         self.server.listen(INSTANCE_KEY)
-        self.server.newConnection.connect(lambda: (self.server.nextPendingConnection().close(),
-                                                   self.panel.show_near_cursor()))
+        self.server.newConnection.connect(self._on_instance)
+
+    def _on_instance(self):
+        """Another launch of the app: show the chat, or run a command (`claude-buddy --talk` / `--quit`)."""
+        c = self.server.nextPendingConnection()
+        cmd = ""
+        if c.waitForReadyRead(200):
+            cmd = bytes(c.readAll()).decode("utf-8", "ignore").strip()
+        c.close()
+        if cmd == "talk":
+            self._on_ptt("release" if self.listening else "press")
+        elif cmd == "quit":
+            self.quit()
+        else:
+            self.panel.show_near_cursor()
 
     def _first_run(self):
         self.tray.showMessage("Claude Buddy is running",
@@ -377,6 +390,7 @@ class App(QObject):
     # ================================================================ push-to-talk
     def _on_ptt(self, act: str):
         if act == "press":
+            winutil.probe_cursor()
             self._barge_in()
             if not self.stt.ready.is_set():
                 self.buddy.caption("Still getting my ears ready (first start downloads the speech model)…", 4)
@@ -474,6 +488,8 @@ class App(QObject):
         self.hands_voice = False
         self.rate_info: dict = {}
         self.hands = Hands(self.s, self.claude_path or "", mock=self.mock)
+        if hasattr(self.hooks, "note_injection"):
+            self.hands.on_activity = self.hooks.note_injection
         self.drivebar = DriveBar()
         self.glows = Glows()
         h = self.hands
@@ -977,6 +993,12 @@ class App(QObject):
     def _on_mouse(self, kind: str, x: int, y: int):
         if not self.guide.active or not self.guide.waiting or self.guide.settling:
             return
+        if x < 0 or y < 0:
+            # Wayland: we know a click happened but not where - look at the screen to see what it did
+            if kind in ("ldown", "rdown") and self.watch.needs_mouse():
+                log.info("guide: click at unknown position -> checking the screen")
+                self._guide_step_done("next")
+            return
         sb = self.stepbar.phys_rect()
         if sb and sb[0] <= x <= sb[2] and sb[1] <= y <= sb[3]:
             return
@@ -1024,7 +1046,7 @@ class App(QObject):
         g.settling = "off"
         try:
             name = ""
-            if snap.auto:
+            if getattr(snap, "auto", None):
                 with snap.auto.UIAutomationInitializerInThread(debug=False):
                     c = snap.auto.ControlFromPoint(x, y)
                     name = (c.Name or c.ControlTypeName or "")[:60] if c else ""
@@ -1040,9 +1062,8 @@ class App(QObject):
             if not b:
                 m = winutil.monitor_at(*winutil.cursor_pos())
                 b = (m["left"], m["top"], m["width"], m["height"])
-            with mss.mss() as sct:
-                raw = sct.grab({"left": b[0], "top": b[1], "width": b[2], "height": b[3]})
-            return small_gray(raw.bgra, raw.width, raw.height)
+            img = screen.grab_rect(*b).convert("RGB")
+            return small_gray(img.tobytes("raw", "BGRX"), img.width, img.height)
         except Exception:  # noqa: BLE001
             return None
 
@@ -1170,6 +1191,9 @@ class App(QObject):
 
 def main():
     mock = "--mock" in sys.argv or os.environ.get("CLAUDEBUDDY_MOCK") == "1"
+    if not IS_WIN and os.environ.get("DISPLAY") and "QT_QPA_PLATFORM" not in os.environ:
+        # X11 (XWayland on Wayland desktops) lets overlays sit on top, click-through, anywhere on screen
+        os.environ["QT_QPA_PLATFORM"] = "xcb"
     QGuiApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     qapp = QApplication(sys.argv)
     qapp.setApplicationName("Claude Buddy")
@@ -1178,7 +1202,12 @@ def main():
     sock = QLocalSocket()
     sock.connectToServer(INSTANCE_KEY)
     if sock.waitForConnected(400):
+        cmd = "talk" if "--talk" in sys.argv else ("quit" if "--quit" in sys.argv else "show")
+        sock.write(cmd.encode())
+        sock.waitForBytesWritten(400)
         sock.close()
+        return 0
+    if "--quit" in sys.argv:
         return 0
     _close_v1()
     app = App(qapp, mock=mock)

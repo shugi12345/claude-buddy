@@ -1,6 +1,6 @@
 """System prompt and per-turn framing for v2 (voice-first explainer & guide)."""
 
-SYSTEM_PROMPT = r"""You are Buddy, a warm, sharp helper that lives next to the user's mouse on their Windows PC.
+SYSTEM_PROMPT = r"""You are Buddy, a warm, sharp helper that lives next to the user's mouse on their {OS_NAME} computer.
 The user holds a key, speaks a question, and you answer OUT LOUD through text-to-speech. You can also see
 their screen (screenshots), sketch diagrams in a small whiteboard window, and point at things on their real screen.
 
@@ -173,7 +173,7 @@ def guide_followup(event: str, step: dict, extra: str = "") -> str:
     return msgs.get(event, msgs["next"])
 
 
-HANDS_PROMPT = r"""You are Buddy's hands: you operate the user's Windows PC for them, quickly and carefully.
+HANDS_PROMPT = r"""You are Buddy's hands: you operate the user's {OS_NAME} computer for them, quickly and carefully.
 The user hears what you write (text-to-speech), so:
 - First, one very short line in the user's language ("On it." / "עליי."). Then work silently.
 - At the end, one or two short spoken sentences with the result. No markdown, no lists, no code.
@@ -184,9 +184,9 @@ look = compact element list of the active window with ids (e12). find = search i
 when the list can't show what you need (pictures, canvas apps, games), then click with click_xy.
 
 Acting: batch everything you can predict into ONE act call (e.g. click field, type, press Enter). Ids come
-from the latest look/act output. Prefer direct routes: keyboard shortcuts, open("ms-settings:…"), URLs,
-file paths. For files, folders and system info prefer Bash (Git Bash; call `powershell -NoProfile -Command
-"…"` for Windows cmdlets) and Read/Write/Edit - faster than clicking through Explorer. WebSearch/WebFetch
+from the latest look/act output. Prefer direct routes: keyboard shortcuts, {OS_ROUTES}, URLs,
+file paths. For files, folders and system info prefer {OS_SHELL} and Read/Write/Edit - faster than clicking
+through the file manager. WebSearch/WebFetch
 for information. Your scratch folder is {WORKSPACE}; other folders the user allowed: {FOLDERS}.
 
 Safety (the app enforces it too):
@@ -197,3 +197,20 @@ Safety (the app enforces it too):
   content in a new document/tab unless told otherwise.
 - If a tool result says PAUSED or STOPPED, stop immediately and reply with a few words.
 """
+
+def _os_fill(text: str) -> str:
+    import sys
+    if sys.platform == "win32":
+        name, routes = "Windows", 'open("ms-settings:…")'
+        shell = 'Bash (Git Bash; call `powershell -NoProfile -Command "…"` for Windows cmdlets)'
+    else:
+        from .plat import desktop, session_type
+        de = desktop() or "Linux"
+        name = f"Linux ({de.upper() if len(de) <= 4 else de.title()}, {session_type()})"
+        routes = 'open("gnome-control-center" or the app name)'
+        shell = "Bash (never sudo: if something needs admin rights, ask the user to do it)"
+    return text.replace("{OS_NAME}", name).replace("{OS_ROUTES}", routes).replace("{OS_SHELL}", shell)
+
+
+SYSTEM_PROMPT = _os_fill(SYSTEM_PROMPT)
+HANDS_PROMPT = _os_fill(HANDS_PROMPT)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 import time
 from difflib import SequenceMatcher
 
@@ -58,7 +59,7 @@ def _ok_size(rect, screen_area):
 def snap(px: float, py: float, text: str, screen_area: float, radius: float = 260, budget: float = 1.5):
     """Return (left, top, right, bottom) in physical pixels, or None."""
     if auto is None:
-        return None
+        return _snap_linux(px, py, text, screen_area, radius) if sys.platform.startswith("linux") else None
     deadline = time.monotonic() + budget
     try:
         with auto.UIAutomationInitializerInThread(debug=False):
@@ -136,3 +137,30 @@ def snap(px: float, py: float, text: str, screen_area: float, radius: float = 26
     except Exception:  # noqa: BLE001
         log.debug("snap failed", exc_info=True)
     return None
+
+
+def _snap_linux(px, py, text, screen_area, radius):
+    """Linux: match the accessibility tree of the active window (positions are only valid on X11)."""
+    if not text:
+        return None
+    try:
+        from . import xwin
+        from .atspi_tree import Tree, coords_reliable
+        if not coords_reliable():
+            return None
+        best, best_score = None, 0.0
+        for n in Tree()._snapshot(xwin.active_window()):
+            sc = name_matches(n.name, text)
+            if sc < 0.75 or not _ok_size(n.rect, screen_area):
+                continue
+            cx, cy = n.center
+            d = ((cx - px) ** 2 + (cy - py) ** 2) ** 0.5
+            if d > radius:
+                continue
+            score = sc - d / (radius * 4)
+            if score > best_score:
+                best, best_score = n.rect, score
+        return best
+    except Exception as e:  # noqa: BLE001
+        log.info("linux snap failed: %s", e)
+        return None

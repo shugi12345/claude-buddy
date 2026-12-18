@@ -202,7 +202,7 @@ class SettingsDialog(QDialog):
         right.addStretch(1)
         lay.addStretch(1)
 
-        self.autostart = QCheckBox("Start Claude Buddy when Windows starts")
+        self.autostart = QCheckBox("Start Claude Buddy when I log in")
         try:
             self.autostart.setChecked(winutil.get_autostart())
         except Exception:  # noqa: BLE001
@@ -262,5 +262,5 @@ class SettingsDialog(QDialog):
             try:
                 winutil.set_autostart(self.autostart.isChecked(), winutil.autostart_command())
             except Exception as e:  # noqa: BLE001
-                QMessageBox.warning(self, "Start with Windows", f"Couldn't change the startup setting: {e}")
+                QMessageBox.warning(self, "Start automatically", f"Couldn't change the startup setting: {e}")
         self.accept()

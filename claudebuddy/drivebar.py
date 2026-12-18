@@ -9,6 +9,7 @@ from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
 
 from . import winutil
+from .plat import IS_WIN
 from .stepbar import CSS
 
 CSS2 = CSS + """
@@ -100,9 +101,10 @@ class DriveBar(QWidget):
     def phys_rect(self):
         if not self.isVisible():
             return None
-        r = winutil.RECT()
-        winutil.user32.GetWindowRect(int(self.winId()), winutil.ctypes.byref(r))
-        return r.left, r.top, r.right, r.bottom
+        if IS_WIN:
+            return winutil.window_rect(int(self.winId()))
+        g, dpr = self.frameGeometry(), self.devicePixelRatioF()
+        return round(g.left() * dpr), round(g.top() * dpr), round((g.right() + 1) * dpr), round((g.bottom() + 1) * dpr)
 
 
 class Glow(QWidget):

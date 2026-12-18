@@ -335,6 +335,25 @@ class Tree:
     def get(self, nid: str) -> Node | None:
         return self.nodes.get(nid)
 
+    @staticmethod
+    def read_text(n: Node, limit: int) -> str:
+        _, m = _uia()
+        try:
+            pat = n.elem.GetCurrentPattern(m.UIA_TextPatternId)
+            if pat:
+                t = pat.QueryInterface(m.IUIAutomationTextPattern).DocumentRange.GetText(limit)
+                if t:
+                    return t
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            pat = n.elem.GetCurrentPattern(m.UIA_ValuePatternId)
+            if pat:
+                return pat.QueryInterface(m.IUIAutomationValuePattern).CurrentValue or ""
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
     # ------------------------------------------------------------------ rendering
     @staticmethod
     def _render(nodes: list[Node]):

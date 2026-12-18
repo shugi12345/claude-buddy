@@ -9,10 +9,8 @@ import logging
 import re
 import subprocess
 
-import mss
-from PIL import Image
-
-from . import winutil
+from . import screen
+from .plat import popen_flags
 from .claude_client import _workdir, clean_env
 
 log = logging.getLogger(__name__)
@@ -25,9 +23,7 @@ def refine(claude: str, px: float, py: float, text: str, label: str, bounds: tup
     left = int(max(bl, min(px - CROP / 2, bl + bw - CROP)))
     top = int(max(bt, min(py - CROP / 2, bt + bh - CROP)))
     w, h = int(min(CROP, bw)), int(min(CROP, bh))
-    with mss.mss() as sct:
-        raw = sct.grab({"left": left, "top": top, "width": w, "height": h})
-    img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+    img = screen.grab_rect(left, top, w, h)
     buf = io.BytesIO()
     img.save(buf, "PNG")
     what = f'the UI element labelled "{text}"' if text else f"the {label or 'target'}"
@@ -43,7 +39,7 @@ def refine(claude: str, px: float, py: float, text: str, label: str, bounds: tup
             [claude, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
              "--no-session-persistence", "--model", "haiku", "--tools", ""],
             input=(json.dumps(msg) + "\n").encode("utf-8"), capture_output=True, timeout=timeout,
-            cwd=_workdir(), env=clean_env(), creationflags=winutil.CREATE_NO_WINDOW)
+            cwd=_workdir(), env=clean_env(), **popen_flags())
         result = ""
         for line in p.stdout.decode("utf-8", "replace").splitlines():
             try:

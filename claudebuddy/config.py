@@ -8,7 +8,10 @@ from dataclasses import asdict, dataclass, fields
 
 log = logging.getLogger(__name__)
 
-APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "ClaudeBuddy")
+if os.name == "nt":
+    APP_DIR = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~"), "ClaudeBuddy")
+else:
+    APP_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "ClaudeBuddy")
 SETTINGS_PATH = os.path.join(APP_DIR, "settings.json")
 LOG_PATH = os.path.join(APP_DIR, "claudebuddy.log")
 WORK_DIR = os.path.join(APP_DIR, "workdir")  # neutral cwd for claude (no project CLAUDE.md)
@@ -29,7 +32,7 @@ class Settings:
     annotation_seconds: int = 45              # 0 = keep until cleared
     snap_to_ui: bool = True                   # snap pointers to real UI elements (UI Automation)
     speak_answers: bool = True                # talk out loud (v2 is voice-first)
-    ptt_combo: str = "Ctrl+Win"               # hold to talk
+    ptt_combo: str = "Ctrl+Win" if os.name == "nt" else "Ctrl+Super"   # hold to talk
     voice_en: str = "en-US-AvaMultilingualNeural"
     voice_he: str = "he-IL-HilaNeural"
     speech_rate: int = 5                      # percent faster/slower than normal

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 import secrets
 import sys
 import threading
@@ -85,7 +86,12 @@ class Hands(QObject):
         self.allowed_dirs = [d.strip() for d in (settings.allowed_folders or "").splitlines() if d.strip()]
         # pipe for the buddy-pc server
         self._key = secrets.token_bytes(16)
-        self._addr = rf"\\.\pipe\ClaudeBuddyHands-{os.getpid()}-{secrets.token_hex(4)}"
+        if sys.platform == "win32":
+            self._addr = rf"\\.\pipe\ClaudeBuddyHands-{os.getpid()}-{secrets.token_hex(4)}"
+        else:
+            run = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+            self._addr = os.path.join(run, f"claude-buddy-hands-{os.getpid()}-{secrets.token_hex(4)}.sock")
+        self.on_activity = None            # called whenever buddy-pc is about to act (Linux X11 needs it)
         self._listener = Listener(self._addr, authkey=self._key)
         self._br = _Bridge()
         self._br.target.connect(self.target.emit)
@@ -368,6 +374,11 @@ class Hands(QObject):
             while True:
                 msg = conn.recv()
                 op = msg.get("op")
+                if self.on_activity is not None and op in ("gate", "target"):
+                    try:
+                        self.on_activity()
+                    except Exception:  # noqa: BLE001
+                        pass
                 if op == "gate":
                     st = self.state
                     conn.send({"state": "paused" if st == "paused" else ("stop" if st in ("stop", "idle")

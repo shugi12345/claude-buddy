@@ -20,6 +20,9 @@ def _add_cuda_dll_dirs():
         if not os.path.isdir(nv):
             continue
         for sub in os.listdir(nv):
+            if sys.platform != "win32":
+                _preload_linux(os.path.join(nv, sub, "lib"))
+                continue
             b = os.path.join(nv, sub, "bin")
             if os.path.isdir(b):
                 try:
@@ -27,6 +30,19 @@ def _add_cuda_dll_dirs():
                 except OSError:
                     pass
                 os.environ["PATH"] = b + os.pathsep + os.environ.get("PATH", "")
+
+
+def _preload_linux(libdir: str):
+    """Linux: CTranslate2 dlopens libcublas/libcudnn by name; preload pip's copies so they're found."""
+    import ctypes
+    import glob
+    if not os.path.isdir(libdir):
+        return
+    for so in sorted(glob.glob(os.path.join(libdir, "lib*.so*"))):
+        try:
+            ctypes.CDLL(so, mode=ctypes.RTLD_GLOBAL)
+        except OSError:
+            pass
 
 
 class Transcriber:

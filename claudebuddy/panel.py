@@ -5,7 +5,7 @@ import time
 
 from PySide6.QtCore import QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QCursor, QGuiApplication, QKeyEvent, QPainter, QPainterPath, QPixmap
-from PySide6.QtWidgets import (QApplication, QCheckBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
+from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
                                QPushButton, QSizeGrip, QTextBrowser, QVBoxLayout, QWidget)
 
 from . import winutil
@@ -20,14 +20,15 @@ QLabel { color: #e8e2dc; }
 #hint { color: #8d827a; font-size: 11px; }
 QTextBrowser { background: transparent; border: none; color: #ece6e0; font-size: 14px;
                selection-background-color: #d97757; }
-QPlainTextEdit { background: #2a2724; border: 1px solid #3f3934; border-radius: 10px; color: #f3eee9;
+QPlainTextEdit { background: #2a2724; border: 1px solid #3f3934; border-radius: 14px; color: #f3eee9;
                  font-size: 14px; padding: 6px; selection-background-color: #d97757; }
 QPlainTextEdit:focus { border-color: #d97757; }
 QPushButton { background: #2d2926; color: #e8e2dc; border: 1px solid #423b35; border-radius: 9px;
               padding: 5px 9px; font-size: 13px; }
 QPushButton:hover { background: #3a3430; }
 QPushButton:disabled { color: #6b625b; }
-QPushButton#send { background: #d97757; color: white; border: none; font-weight: 600; padding: 5px 14px; }
+QPushButton#send { background: #d97757; color: white; border: none; font-weight: 700; font-size: 17px;
+                   border-radius: 20px; padding: 0; }
 QPushButton#send:hover { background: #e2896b; }
 QPushButton#stop { background: #5b2f2a; border-color: #7a3c35; }
 QPushButton#flat { background: transparent; border: none; padding: 3px 6px; font-size: 14px; }
@@ -102,26 +103,16 @@ class Panel(QWidget):
         lay.setContentsMargins(12, 8, 12, 10)
         lay.setSpacing(8)
 
-        # header
+        # header: title + three buttons
         head = QHBoxLayout()
         self.title = QLabel("✳  Claude Buddy")
         self.title.setObjectName("title")
-        self.chip = QLabel(settings.model)
-        self.chip.setObjectName("chip")
         head.addWidget(self.title)
-        head.addWidget(self.chip)
         head.addStretch(1)
-        self.btn_clear = self._flat("⌫", "Clear drawings from the screen", self.clear_drawings.emit)
         self.btn_new = self._flat("＋", "New conversation", self.new_chat.emit)
-        self.btn_speak = self._flat("🔊", "Read the last answer aloud", self.speak_last.emit)
-        self.btn_copy = self._flat("⧉", "Copy the last answer", self._copy_last)
         self.btn_settings = self._flat("⚙", "Settings", self.open_settings.emit)
-        self.btn_pin = self._flat("📌", "Keep on top", self._toggle_pin)
-        self.btn_pin.setCheckable(True)
-        self.btn_pin.setChecked(True)
         self.btn_close = self._flat("✕", "Hide (Esc)", self.hide)
-        for b in (self.btn_clear, self.btn_new, self.btn_speak, self.btn_copy, self.btn_settings, self.btn_pin,
-                  self.btn_close):
+        for b in (self.btn_new, self.btn_settings, self.btn_close):
             head.addWidget(b)
         self.header = QWidget()
         self.header.setLayout(head)
@@ -153,28 +144,7 @@ class Panel(QWidget):
         self.banner.hide()
         lay.addWidget(self.banner)
 
-        # screenshot strip
-        strip = QHBoxLayout()
-        self.thumb = QLabel()
-        self.thumb.setFixedHeight(46)
-        self.thumb.setStyleSheet("border: 1px solid #3f3934; border-radius: 6px;")
-        self.shot_label = QLabel("No screenshot attached")
-        self.shot_label.setObjectName("hint")
-        self.btn_retake = self._flat("📷", "Take a fresh screenshot of the screen under the mouse", self.retake.emit)
-        self.btn_region = self._flat("⬚", "Select an area of the screen", self.pick_region.emit)
-        self.btn_drop = self._flat("🗙", "Don't send the screenshot", self._drop_shot)
-        self.auto_shot = QCheckBox("Fresh screenshot each message")
-        self.auto_shot.setChecked(settings.attach_screen_on_followups)
-        self.auto_shot.setToolTip("When on, every message includes what's on your screen right now.")
-        strip.addWidget(self.thumb)
-        strip.addWidget(self.shot_label, 1)
-        strip.addWidget(self.btn_retake)
-        strip.addWidget(self.btn_region)
-        strip.addWidget(self.btn_drop)
-        lay.addLayout(strip)
-        lay.addWidget(self.auto_shot)
-
-        # status
+        # status (only while busy) + stop
         st = QHBoxLayout()
         self.status = QLabel("")
         self.status.setObjectName("status")
@@ -189,21 +159,17 @@ class Panel(QWidget):
         # input row
         row = QHBoxLayout()
         self.input = InputBox()
-        self.input.setPlaceholderText("Ask about your screen…   (Enter to send, Shift+Enter = new line)")
-        self.input.setFixedHeight(64)
+        self.input.setPlaceholderText("Ask anything…")
+        self.input.setFixedHeight(48)
         self.input.submit.connect(self._submit)
         self.input.escape.connect(self.hide)
-        self.btn_mic = QPushButton("🎤")
-        self.btn_mic.setToolTip("Talk instead of typing (Windows voice typing, Win+H)")
-        self.btn_mic.clicked.connect(self.voice.emit)
-        self.btn_send = QPushButton("Send")
+        self.btn_send = QPushButton("↑")
         self.btn_send.setObjectName("send")
+        self.btn_send.setToolTip("Send (Enter)")
+        self.btn_send.setFixedSize(40, 40)
         self.btn_send.clicked.connect(self._submit)
-        col = QVBoxLayout()
-        col.addWidget(self.btn_send)
-        col.addWidget(self.btn_mic)
         row.addWidget(self.input, 1)
-        row.addLayout(col)
+        row.addWidget(self.btn_send, 0, Qt.AlignVCenter)
         lay.addLayout(row)
 
         grip_row = QHBoxLayout()
@@ -212,6 +178,19 @@ class Panel(QWidget):
         grip_row.addWidget(self.hint, 1)
         grip_row.addWidget(QSizeGrip(self), 0, Qt.AlignRight | Qt.AlignBottom)
         lay.addLayout(grip_row)
+
+        # kept for compatibility, not shown (the screen is always shared; it's a setting)
+        self.auto_shot = QCheckBox(self)
+        self.auto_shot.setChecked(settings.attach_screen_on_followups)
+        self.auto_shot.hide()
+        self.thumb, self.shot_label = QLabel(self), QLabel(self)
+        self.btn_retake = self._flat("", "", self.retake.emit)
+        self.btn_region = self._flat("", "", self.pick_region.emit)
+        self.btn_drop = self._flat("", "", self._drop_shot)
+        self.btn_mic = self._flat("", "", self.voice.emit)
+        for w in (self.thumb, self.shot_label, self.btn_retake, self.btn_region, self.btn_drop, self.btn_mic):
+            w.setParent(self)
+            w.hide()
 
         self._timer = QTimer(self)
         self._timer.setInterval(250)
@@ -236,10 +215,6 @@ class Panel(QWidget):
         super().showEvent(e)
         winutil.exclude_from_capture(int(self.winId()))
 
-    def _toggle_pin(self):
-        on = self.btn_pin.isChecked()
-        self.setWindowFlag(Qt.WindowStaysOnTopHint, on)
-        self.show()
 
     def set_hotkey_hint(self, text: str):
         self.hint.setText(text)
@@ -331,11 +306,6 @@ class Panel(QWidget):
                 return m["text"]
         return ""
 
-    def _copy_last(self):
-        t = self.last_answer()
-        if t:
-            QApplication.clipboard().setText(t)
-            self.status.setText("Copied.")
 
     def render(self):
         sb = self.view.verticalScrollBar()
@@ -343,9 +313,8 @@ class Panel(QWidget):
         parts = []
         for m in self.messages:
             if m["role"] == "user":
-                cam = " 📷" if m.get("shot") else ""
                 q = m["text"].replace("\n", "\n> ")
-                parts.append(f"> **You{cam}:** {q}")
+                parts.append(f"> {q}")
             elif m["role"] == "assistant":
                 parts.append(m["text"])
             elif m["role"] == "error":
@@ -357,7 +326,7 @@ class Panel(QWidget):
         if not parts:
             self.set_welcome()
             return
-        self.view.setMarkdown("\n\n---\n\n".join(parts))
+        self.view.setMarkdown("\n\n".join(parts))
         if at_bottom or self.streaming:
             sb.setValue(sb.maximum())
 

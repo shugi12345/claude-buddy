@@ -8,7 +8,7 @@ Claude Code. No API key and no paid API.
 | You ask | Buddy does |
 |---|---|
 | "What's this button?" / "What does this error mean?" | Answers, and an orange cursor flies to the thing it's talking about |
-| "How does Kubernetes work?" / "איך עובד DNS?" | Dims the screen and **draws a new diagram**: boxes and arrows appear one by one as it explains |
+| "How does Kubernetes work?" / "איך עובד DNS?" | Opens a small **sketch tab** in the corner and **sketches a hand-drawn diagram**, box by box, as it explains |
 | "How do I change my wallpaper?" | **Walks you through it on your real screen**, one highlighted step at a time. When you click the highlighted thing, the highlight disappears, Buddy looks at the new screen and gives the next step, until it's done |
 | "Turn on dark mode" / "Write a shopping list in Notepad" / "Rename the photos in my Downloads by date" | **Does it for you**: clicks, types, opens apps, runs commands and edits files, quickly, while telling you what it's doing |
 
@@ -57,8 +57,9 @@ installer, run `installer\build.cmd` (needs [Inno Setup 6](https://jrsoftware.or
     antivirus or Windows security, or pressing anything in "run as administrator" windows. It asks you to
     do those yourself.
   - Every action is written to `actions.log` (Settings → Open the action log).
-- **Diagrams:** click anywhere to close one; **Replay** plays the explanation again. Hold Ctrl+Win to ask a
-  follow-up ("what does etcd do exactly?").
+- **Sketch tab:** drag it by its top bar, resize it from the corner, double-click the top bar (or ⤢) to
+  make it big, ↻ to replay, ✕ or Esc to close. It never steals your keyboard, so you can keep working.
+  Hold Ctrl+Win to ask a follow-up ("what does etcd do exactly?").
 - **Guides:** a bar at the top shows the current step, with back, repeat, **Next** (if you did the step in
   a way Buddy didn't notice, such as with a keyboard shortcut) and stop. You can also say "next", "back",
   "repeat" or "stop" (הבא, חזור, שוב, עצור). If you click something other than the highlighted step and
@@ -73,7 +74,9 @@ installer, run `installer\build.cmd` (needs [Inno Setup 6](https://jrsoftware.or
   `@point`, `@step`…).
 - **Mouth:** Microsoft Edge's free neural voices (English and Hebrew). If they're unreachable it uses the
   built-in Windows voices. Speech starts while Claude is still writing.
-- **Drawing:** Claude only says *what* is in a diagram; the app lays it out so boxes never overlap. For
+- **Drawing:** Claude only says *what* is in a diagram (a few short-labelled boxes and arrows, one idea
+  per sketch); the app lays it out so boxes never overlap, picks the direction that fits the tab, routes
+  arrows around boxes, and sketches it with a pencil look. For
   pointing, the app asks Windows' accessibility system for the real button with that name, so highlights
   sit exactly on it. If it can't find the button, it takes a second, zoomed-in look.
 - **Noticing a step:** the app watches clicks and keys (only while a guide step is waiting) and waits

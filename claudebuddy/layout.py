@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-MAX_NODES = 18
+MAX_NODES = 12
 GAP_MAIN = 96      # between ranks (room for edge labels)
 GAP_CROSS = 56     # between siblings in a rank
 GROUP_PAD = 22
@@ -51,6 +51,7 @@ class EdgeGeom:
     style: str = "solid"
     both: bool = False
     via: tuple | None = None   # detour point when the direct route would cross another box
+    loop: bool = False         # route as a C-shaped loop around the side (via = how far out it goes)
 
 
 @dataclass
@@ -72,6 +73,10 @@ def default_measure(node: dict) -> tuple[float, float]:
     sw = min(len(sub), 30) * 8.6
     slines = math.ceil(len(sub) / 30) if sub else 0
     return max(120, max(lw, sw) + 36), 26 + lines * 28 + slines * 21
+
+
+# gaps between ranks; widened per diagram so edge labels fit between the boxes (set in layout())
+_GAP = {"main_h": GAP_MAIN, "main_v": GAP_MAIN, "cross": GAP_CROSS}
 
 
 # ------------------------------------------------------------------ input cleanup
@@ -195,7 +200,8 @@ def _place_layers(layers, sizes, vertical: bool) -> dict:
     main = 0.0
     lines = []
     for layer in layers:
-        cross_len = sum(sizes[u][0 if vertical else 1] for u in layer) + GAP_CROSS * (len(layer) - 1)
+        gap_c = _GAP["cross"] if vertical else GAP_CROSS
+        cross_len = sum(sizes[u][0 if vertical else 1] for u in layer) + gap_c * (len(layer) - 1)
         thick = max(sizes[u][1 if vertical else 0] for u in layer)
         lines.append((layer, cross_len, thick))
     widest = max((c for _, c, _ in lines), default=0)
@@ -205,11 +211,11 @@ def _place_layers(layers, sizes, vertical: bool) -> dict:
             w, h = sizes[u]
             if vertical:
                 pos[u] = (c, main + (thick - h) / 2)
-                c += w + GAP_CROSS
+                c += w + gap_c
             else:
                 pos[u] = (main + (thick - w) / 2, c)
                 c += h + GAP_CROSS
-        main += thick + GAP_MAIN
+        main += thick + (_GAP["main_h"] if not vertical else _GAP["main_v"])
     return pos
 
 
@@ -359,8 +365,8 @@ def _detour(p1, p2, obstacles, vertical, bounds_w, bounds_h):
         mx = (p1[0] + p2[0]) / 2
         x = left if abs(mx - left) <= abs(right - mx) else right
         return (x, my)
-    top = min(r.y for r in hits) - 30
-    bottom = max(r.y + r.h for r in hits) + 30
+    top = min(r.y for r in hits) - 44
+    bottom = max(r.y + r.h for r in hits) + 44
     mx = sum(r.cx for r in hits) / len(hits)
     my = (p1[1] + p2[1]) / 2
     y = top if abs(my - top) <= abs(bottom - my) else bottom
@@ -378,6 +384,10 @@ def layout(scene: dict, measure=default_measure) -> Layout:
     if not nodes:
         return out
     node_size = {nid: measure(n) for nid, n in nodes.items()}
+    longest = max((len(str(e.get("label", "") or "")) for e in sc["edges"]), default=0)
+    _GAP["main_h"] = max(GAP_MAIN, longest * 8.5 + 56)        # label sits on a horizontal edge
+    _GAP["main_v"] = GAP_MAIN + (10 if longest else 0)
+    _GAP["cross"] = max(GAP_CROSS, min(longest, 16) * 7.5 + 30) if longest else GAP_CROSS
     unit_of = {nid: (n.get("in") or nid) for nid, n in nodes.items()}
 
     # 1) inner layout of each group
@@ -451,11 +461,50 @@ def layout(scene: dict, measure=default_measure) -> Layout:
         vert = dy_ > dx_ if kind == "hub" else (vertical_main if (dy_ > ra.h / 2 if vertical_main else dx_ > ra.w / 2) else not vertical_main)
         others = [r for nid, r in out.nodes.items() if nid not in (e["from"], e["to"])]
         via = _detour(p1, p2, others, vert, out.width, out.height) if kind != "hub" else None
-        if via:
+        loop = False
+        backward = (rb.cy < ra.cy - 1) if vert else (rb.cx < ra.cx - 1)
+        if via and not backward:
             p1 = _clip(ra, via[0], via[1]) if not vert else _clip(ra, ra.cx, rb.cy)
             p2 = _clip(rb, via[0], via[1]) if not vert else _clip(rb, rb.cx, ra.cy)
+        elif via:
+            hits = [r for r in others if _seg_hits(p1, p2, r)] or others
+            if vert:
+                # C-shaped loop around the left/right side: leave and enter boxes from that side
+                left = via[0] < (ra.cx + rb.cx) / 2
+                edge_x = (min(r.x for r in hits + [ra, rb]) if left else max(r.x + r.w for r in hits + [ra, rb]))
+                out_x = edge_x + (-1 if left else 1) * 60
+                p1 = (ra.x - 6, ra.cy) if left else (ra.x + ra.w + 6, ra.cy)
+                p2 = (rb.x - 6, rb.cy) if left else (rb.x + rb.w + 6, rb.cy)
+                via = (out_x, (ra.cy + rb.cy) / 2)
+            else:
+                top = via[1] < (ra.cy + rb.cy) / 2
+                edge_y = (min(r.y for r in hits + [ra, rb]) if top else max(r.y + r.h for r in hits + [ra, rb]))
+                out_y = edge_y + (-1 if top else 1) * 56
+                p1 = (ra.cx, ra.y - 6) if top else (ra.cx, ra.y + ra.h + 6)
+                p2 = (rb.cx, rb.y - 6) if top else (rb.cx, rb.y + rb.h + 6)
+                via = ((ra.cx + rb.cx) / 2, out_y)
+            loop = True
         out.edges.append(EdgeGeom(e["id"], e["from"], e["to"], str(e.get("label", "") or ""), p1, p2, vert,
-                                  str(e.get("style", "solid")), str(e.get("dir", "")) == "both", via))
+                                  str(e.get("style", "solid")), str(e.get("dir", "")) == "both", via, loop))
+    _fit_loops(out)
     out.info.update({e["id"]: e for e in sc["edges"]})
     out.info["__title__"] = sc["title"]
     return out
+
+
+def _fit_loops(out: Layout):
+    """Loops can swing outside the boxes: shift everything so they stay inside the drawing area."""
+    xs = [e.via[0] for e in out.edges if e.loop] + [0.0]
+    ys = [e.via[1] for e in out.edges if e.loop] + [0.0]
+    dx, dy = max(0.0, -min(xs) + 16), max(0.0, -min(ys) + 16)
+    if dx or dy:
+        for d in (out.nodes, out.groups):
+            for k, r in d.items():
+                d[k] = r.moved(dx, dy)
+        for e in out.edges:
+            e.p1 = (e.p1[0] + dx, e.p1[1] + dy)
+            e.p2 = (e.p2[0] + dx, e.p2[1] + dy)
+            if e.via:
+                e.via = (e.via[0] + dx, e.via[1] + dy)
+    out.width = max([out.width + dx] + [e.via[0] + 16 for e in out.edges if e.loop])
+    out.height = max([out.height + dy] + [e.via[1] + 16 for e in out.edges if e.loop])

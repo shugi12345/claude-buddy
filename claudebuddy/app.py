@@ -253,9 +253,8 @@ class App(QObject):
         p = self.panel
         for w in (p.thumb, p.shot_label, p.btn_retake, p.btn_region, p.btn_drop):
             w.hide()
-        p.auto_shot.setText("Let Buddy see my screen")
         p.auto_shot.setChecked(True)
-        p.input.setPlaceholderText(f"Type a question… (or hold {self.s.ptt_combo} and talk)")
+        p.input.setPlaceholderText(f"Type here, or hold {self.s.ptt_combo} and talk")
         p.send.connect(lambda t: self.ask(t, detect_lang(t), via="text"))
         p.stop.connect(self.stop_all)
         p.new_chat.connect(self.new_topic)
@@ -264,16 +263,11 @@ class App(QObject):
         p.speak_last.connect(self._replay)
         p.clear_drawings.connect(self._clear_visuals)
         p.btn_mic.setToolTip(f"Hold {self.s.ptt_combo} anywhere to talk")
-        p.set_hotkey_hint(f"Hold {self.s.ptt_combo} to talk  ·  tap it to open this chat")
+        p.set_hotkey_hint("")
         p.view.setMarkdown(
-            f"### Hi, I'm Buddy\n\n**Hold {self.s.ptt_combo}**, ask out loud, and let go.\n\n"
-            "- *\"What's this button?\"* - I'll tell you and point at it\n"
-            "- *\"How does Kubernetes work?\"* - I'll draw it out while I explain\n"
-            "- *\"How do I change my wallpaper?\"* - I'll walk you through it, one click at a time, "
-            "and notice when you've done each step\n"
-            "- *\"Turn on dark mode\"* / *\"Write a shopping list in Notepad\"* - I'll just do it. "
-            "Move the mouse to take over, Esc twice to stop. I ask before anything risky.\n\n"
-            "English or Hebrew. Shake the mouse or press Esc to make me stop talking.")
+            f"### Hi, I'm Buddy\n\nHold **{self.s.ptt_combo}**, ask out loud, let go.\n\n"
+            "Ask me what something is, how something works, how to do something, or to just do it for you. "
+            "Esc or a quick mouse shake stops me.")
 
     def _make_tray(self):
         self.icon = QIcon(make_icon_pixmap(64))

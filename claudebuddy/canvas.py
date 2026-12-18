@@ -1,42 +1,61 @@
-"""Explainer canvas: dims the screen and draws a fresh diagram that builds up in sync with speech.
+"""Explainer "sketch tab": a small floating whiteboard window where the diagram is sketched by hand,
+piece by piece, in sync with speech.
 
-The window is opaque (a darkened snapshot of the screen is its background), which keeps 30 fps
-animation cheap. It's excluded from screenshots, accepts clicks (click = close, or the corner buttons).
+- Opens at the bottom-right of the screen you're on, sized to the diagram; drag it by the top bar,
+  resize from the bottom-right corner, double-click the top bar (or ⤢) to make it big.
+- Never takes keyboard focus, so you can keep working while it explains.
+- Excluded from screenshots (Buddy never sees its own drawings).
 """
 from __future__ import annotations
 
 import math
 import time
 
-import mss
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QImage, QPainter, QPainterPath, QPen, QPolygonF,
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication, QPainter, QPainterPath, QPen,
                            QTextOption)
 from PySide6.QtWidgets import QWidget
 
 from . import layout as L
+from . import sketch as S
 from . import winutil
-from .overlay import screen_phys_rect
 
-ACCENT = QColor(217, 119, 87)
-ACCENT2 = QColor(240, 178, 122)
-CARD = QColor(36, 32, 29)
-TEXT = QColor(246, 241, 236)
-SUB = QColor(190, 178, 168)
-STYLE_COLORS = {"primary": ACCENT, "muted": QColor(120, 110, 102), "warn": QColor(226, 92, 80),
-                "good": QColor(96, 184, 122), "info": QColor(98, 156, 226)}
+# ------------------------------------------------------------------ look
+PAPER = QColor(251, 248, 241)
+INK = QColor(43, 41, 38)
+INK_SOFT = QColor(92, 86, 80)
+ACCENT = QColor(232, 89, 12)            # marker used for the "this one" circle
+FILLS = {"primary": QColor(255, 221, 194), "info": QColor(208, 230, 255), "good": QColor(211, 242, 214),
+         "warn": QColor(255, 214, 210), "muted": QColor(236, 232, 226), "": QColor(255, 236, 200)}
+NOTE = QColor(255, 243, 160)
+CHROME = QColor(36, 33, 30)
 
-F_LABEL = QFont("Segoe UI", 15)
-F_LABEL.setWeight(QFont.DemiBold)
-F_SUB = QFont("Segoe UI", 11)
-F_ICON = QFont("Segoe UI Emoji", 16)
-F_GROUP = QFont("Segoe UI", 11)
-F_GROUP.setWeight(QFont.Bold)
-F_TITLE = QFont("Segoe UI", 22)
-F_TITLE.setWeight(QFont.DemiBold)
-F_CAPTION = QFont("Segoe UI", 15)
-F_EDGE = QFont("Segoe UI", 10)
-F_BTN = QFont("Segoe UI", 11)
+HAND = ["Ink Free", "Segoe Print", "Comic Sans MS"]
+
+
+def _font(size: float, bold=False, hand=True) -> QFont:
+    f = QFont()
+    f.setFamilies(HAND if hand else ["Segoe UI"])
+    f.setPixelSize(int(size))
+    if bold:
+        f.setWeight(QFont.Bold)
+    return f
+
+
+F_LABEL = _font(21, bold=True)
+F_SUB = _font(15)
+F_ICON = QFont("Segoe UI Emoji")
+F_ICON.setPixelSize(20)
+F_GROUP = _font(17, bold=True)
+F_EDGE = _font(15)
+F_NOTE = _font(15)
+F_TITLE = _font(19, bold=True)
+F_CAPTION = _font(14, hand=False)
+F_BTN = _font(15, hand=False)
+
+SHADOW = 14          # transparent margin around the card for the shadow
+HEADER = 42
+PAD = 22
 
 
 def _rtl(t: str) -> bool:
@@ -53,19 +72,19 @@ def _opt(text: str, center=True) -> QTextOption:
     return o
 
 
-WRAP_W = 230.0
+WRAP_W = 200.0
 
 
 def measure(node: dict) -> tuple[float, float]:
-    """Real text measurement for the layout engine (in canvas units = px at scale 1)."""
+    """Real text measurement for the layout engine (canvas units)."""
     label, sub = str(node.get("label", "")), str(node.get("sub", "") or "")
     fl, fs = QFontMetricsF(F_LABEL), QFontMetricsF(F_SUB)
     lr = fl.boundingRect(QRectF(0, 0, WRAP_W, 1000), Qt.TextWordWrap, label)
     sr = fs.boundingRect(QRectF(0, 0, WRAP_W, 1000), Qt.TextWordWrap, sub) if sub else QRectF()
-    icon = 34 if node.get("icon") else 0
-    w = max(lr.width() + icon, sr.width()) + 40
-    h = lr.height() + (sr.height() + 4 if sub else 0) + 28
-    return max(130.0, w), max(58.0, h)
+    icon = 30 if node.get("icon") else 0
+    w = max(lr.width() + icon, sr.width()) + 44
+    h = lr.height() + (sr.height() + 2 if sub else 0) + 30
+    return max(124.0, w), max(60.0, h)
 
 
 def _mirror(lay: L.Layout):
@@ -77,6 +96,77 @@ def _mirror(lay: L.Layout):
     for e in lay.edges:
         e.p1 = (W - e.p1[0], e.p1[1])
         e.p2 = (W - e.p2[0], e.p2[1])
+        if e.via:
+            e.via = (W - e.via[0], e.via[1])
+
+
+def _qr(r: L.Rect) -> QRectF:
+    return QRectF(r.x, r.y, r.w, r.h)
+
+
+def edge_path(e: L.EdgeGeom) -> QPainterPath:
+    a, b = QPointF(*e.p1), QPointF(*e.p2)
+    path = QPainterPath(a)
+    if e.via and e.loop:
+        v = QPointF(*e.via)
+        if e.vertical:
+            path.cubicTo(QPointF(v.x(), a.y()), QPointF(v.x(), b.y()), b)
+        else:
+            path.cubicTo(QPointF(a.x(), v.y()), QPointF(b.x(), v.y()), b)
+    elif e.via:
+        v = QPointF(*e.via)
+        if e.vertical:
+            path.cubicTo(QPointF(a.x(), (a.y() + v.y()) / 2), QPointF(v.x(), (a.y() + v.y()) / 2), v)
+            path.cubicTo(QPointF(v.x(), (v.y() + b.y()) / 2), QPointF(b.x(), (v.y() + b.y()) / 2), b)
+        else:
+            path.cubicTo(QPointF((a.x() + v.x()) / 2, a.y()), QPointF((a.x() + v.x()) / 2, v.y()), v)
+            path.cubicTo(QPointF((v.x() + b.x()) / 2, v.y()), QPointF((v.x() + b.x()) / 2, b.y()), b)
+    elif e.vertical:
+        my = (a.y() + b.y()) / 2
+        path.cubicTo(QPointF(a.x(), my), QPointF(b.x(), my), b)
+    else:
+        mx = (a.x() + b.x()) / 2
+        path.cubicTo(QPointF(mx, a.y()), QPointF(mx, b.y()), b)
+    return path
+
+
+class Sketch:
+    """Pre-computed hand-drawn strokes for one laid-out scene."""
+
+    def __init__(self, lay: L.Layout):
+        self.lay = lay
+        self.shapes: dict[str, dict] = {}
+        for gid, r in lay.groups.items():
+            self.shapes[gid] = {"strokes": S.rect(_qr(r), gid, rough=1.2, double=False)}
+        for nid, r in lay.nodes.items():
+            self.shapes[nid] = {"strokes": S.rect(_qr(r), nid), "fill": S.fill_poly(_qr(r), nid)}
+        self.label_boxes: dict[str, QRectF] = {}
+        node_rects = [_qr(r).adjusted(-6, -6, 6, 6) for r in lay.nodes.values()]
+        for e in lay.edges:
+            path = edge_path(e)
+            body = S.curve(path, e.id, rough=1.1, double=e.style != "dashed")
+            tip = path.pointAtPercent(1)
+            ang = math.radians(-path.angleAtPercent(0.995))
+            heads = S.arrowhead(tip, ang, e.id)
+            if e.both:
+                heads += S.arrowhead(path.pointAtPercent(0), math.radians(-path.angleAtPercent(0.005)) + math.pi,
+                                     e.id + "b")
+            self.shapes[e.id] = {"strokes": body, "heads": heads}
+            if e.label:
+                fm = QFontMetricsF(F_EDGE)
+                w, h = fm.horizontalAdvance(e.label) + 14, fm.height() + 4
+                box = None
+                for t in (0.5, 0.42, 0.58, 0.34, 0.66, 0.26, 0.74, 0.2, 0.8):
+                    m = path.pointAtPercent(t)
+                    cand = QRectF(m.x() - w / 2, m.y() - h / 2, w, h)
+                    if not any(cand.intersects(r) for r in node_rects) and \
+                            not any(cand.intersects(b) for b in self.label_boxes.values()):
+                        box = cand
+                        break
+                if box is None:
+                    m = path.pointAtPercent(0.5)
+                    box = QRectF(m.x() - w / 2, m.y() - h / 2, w, h)
+                self.label_boxes[e.id] = box
 
 
 class ExplainCanvas(QWidget):
@@ -86,45 +176,41 @@ class ExplainCanvas(QWidget):
     def __init__(self):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
                          | Qt.WindowDoesNotAcceptFocus)
+        self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setCursor(Qt.ArrowCursor)
-        self.bg: QImage | None = None
+        self.setMouseTracking(True)
         self.lay: L.Layout | None = None
-        self.old: tuple | None = None          # (layout, visible, t) for cross-fade between scenes
+        self.sk: Sketch | None = None
+        self.old: tuple | None = None          # (sketch, visible, t, scale, off) fading out
         self.visible: dict[str, float] = {}    # id -> time it appeared
         self.focus_id = ""
         self.focus_t = 0.0
         self.notes: list[tuple[str, str, float]] = []
         self.caption = ""
         self.hint = ""
+        self.title = ""
         self.scale = 1.0
         self.off = QPointF(0, 0)
         self.scene_t = 0.0
-        self.btn_replay = QRectF()
-        self.btn_close = QRectF()
+        self.big = False
+        self.user_geom: QRect | None = None    # where the user dragged/resized it to
+        self.screen_ = None
+        self.btns: dict[str, QRectF] = {}
+        self.hover = ""
+        self._drag = None
+        self._resize = None
         self.timer = QTimer(self)
-        self.timer.setInterval(33)
+        self.timer.setInterval(30)
         self.timer.timeout.connect(self.update)
         self._native = False
 
     # ------------------------------------------------------------ open/close
     def open_on(self, screen):
-        l, t, w, h = screen_phys_rect(screen)
-        try:
-            with mss.mss() as sct:
-                raw = sct.grab({"left": l, "top": t, "width": w, "height": h})
-            img = QImage(raw.bgra, raw.width, raw.height, QImage.Format_RGB32).copy()
-            small = img.scaled(max(1, img.width() // 10), max(1, img.height() // 10), Qt.IgnoreAspectRatio,
-                               Qt.SmoothTransformation)
-            img = small.scaled(img.width(), img.height(), Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
-            img.setDevicePixelRatio(screen.devicePixelRatio())
-            self.bg = img
-        except Exception:  # noqa: BLE001
-            self.bg = None
-        self.setScreen(screen)
-        self.setGeometry(screen.geometry())
-        self.lay, self.old = None, None
-        self.visible, self.notes, self.focus_id, self.caption = {}, [], "", ""
+        self.screen_ = screen
+        self.lay, self.sk, self.old = None, None, None
+        self.visible, self.notes, self.focus_id, self.caption, self.title = {}, [], "", "", ""
+        self.big = False
+        self._place(QRectF(0, 0, 560, 380))
         self.show()
         self.raise_()
         if not self._native:
@@ -138,17 +224,69 @@ class ExplainCanvas(QWidget):
             self.timer.stop()
             self.closed.emit()
 
+    def _card(self) -> QRectF:
+        return QRectF(self.rect()).adjusted(SHADOW, SHADOW, -SHADOW, -SHADOW)
+
+    def _caption_h(self) -> float:
+        if not self.caption:
+            return 0.0
+        fm = QFontMetricsF(F_CAPTION)
+        w = self._card().width() - 2 * PAD
+        return fm.boundingRect(QRectF(0, 0, w, 400), Qt.TextWordWrap, self.caption).height() + 18
+
+    def _place(self, content: QRectF | None = None):
+        """Size the tab to the diagram (unless the user sized it) and keep it on screen."""
+        scr = self.screen_ or QGuiApplication.primaryScreen()
+        g = scr.availableGeometry()
+        if self.big:
+            w, h = int(g.width() * 0.8), int(g.height() * 0.82)
+            geo = QRect(g.x() + (g.width() - w) // 2, g.y() + (g.height() - h) // 2, w, h)
+        elif self.user_geom is not None:
+            geo = QRect(self.user_geom)
+        else:
+            cw = content.width() if content else 560
+            ch = content.height() if content else 380
+            s0 = 0.78
+            w = int(min(g.width() * 0.46, 1180, max(520, cw * s0 + 2 * PAD + 2 * SHADOW)))
+            h = int(min(g.height() * 0.66, max(360, ch * s0 + 2 * PAD + HEADER + 70 + 2 * SHADOW)))
+            geo = QRect(g.right() - w - 10, g.bottom() - h - 10, w, h)
+        geo.moveLeft(max(g.left() - SHADOW, min(geo.left(), g.right() - geo.width() + SHADOW)))
+        geo.moveTop(max(g.top() - SHADOW, min(geo.top(), g.bottom() - geo.height() + SHADOW)))
+        self.setGeometry(geo)
+        self._fit()
+
+    def toggle_big(self):
+        self.big = not self.big
+        self._place(QRectF(0, 0, self.lay.width, self.lay.height) if self.lay else None)
+
     # ------------------------------------------------------------ content
     def set_scene(self, scene: dict):
-        if self.lay is not None:
-            self.old = (self.lay, dict(self.visible), time.monotonic(), self.scale, QPointF(self.off))
-        self.lay = L.layout(scene, measure)
+        if self.sk is not None:
+            self.old = (self.sk, dict(self.visible), time.monotonic(), self.scale, QPointF(self.off))
+        self.lay = self._best_layout(scene)
         texts = [str(v.get("label", "")) for v in self.lay.info.values() if isinstance(v, dict)]
-        if _rtl(" ".join(texts) + " " + str(scene.get("title", ""))):
+        self.title = str(scene.get("title", "") or "")
+        if _rtl(" ".join(texts) + " " + self.title):
             _mirror(self.lay)
+        self.sk = Sketch(self.lay)
         self.visible, self.notes, self.focus_id = {}, [], ""
         self.scene_t = time.monotonic()
-        self._fit()
+        self._place(QRectF(0, 0, self.lay.width, self.lay.height))
+
+    def _best_layout(self, scene: dict) -> L.Layout:
+        """Top-down and left-right versions of a layered diagram: keep whichever reads bigger in the tab."""
+        lay = L.layout(scene, measure)
+        kind = str(scene.get("layout", "layers")).lower()
+        if kind not in ("layers", "flow") or not scene.get("edges"):
+            return lay
+        alt = L.layout(dict(scene, layout="flow" if kind == "layers" else "layers"), measure)
+        scr = self.screen_ or QGuiApplication.primaryScreen()
+        g = scr.availableGeometry()
+        mw, mh = min(g.width() * 0.46, 1180) - 2 * PAD - 2 * SHADOW, g.height() * 0.66 - 2 * PAD - HEADER - 70 - 2 * SHADOW
+
+        def score(x):       # how big it can be drawn; wide shapes suit a small tab better
+            return min(mw / max(1, x.width), mh / max(1, x.height)) * (1.25 if x.width >= x.height else 1.0)
+        return alt if score(alt) > score(lay) * 1.05 else lay
 
     def show_ids(self, ids: list[str]):
         if not self.lay:
@@ -156,11 +294,11 @@ class ExplainCanvas(QWidget):
         now = time.monotonic()
         for k, i in enumerate(ids):
             if i in self.lay.groups or i in self.lay.nodes or any(e.id == i for e in self.lay.edges):
-                self.visible.setdefault(i, now + k * 0.12)
                 if i in self.lay.nodes:
                     g = self.lay.info[i].get("in")
                     if g:
                         self.visible.setdefault(g, now)
+                self.visible.setdefault(i, now + k * 0.18)
 
     def show_all(self):
         if not self.lay:
@@ -171,7 +309,8 @@ class ExplainCanvas(QWidget):
     def focus(self, nid: str):
         if self.lay and (nid in self.lay.nodes or nid in self.lay.groups):
             self.show_ids([nid])
-            self.focus_id, self.focus_t = nid, time.monotonic()
+            if nid != self.focus_id:
+                self.focus_id, self.focus_t = nid, time.monotonic()
 
     def unfocus(self):
         self.focus_id = ""
@@ -181,10 +320,13 @@ class ExplainCanvas(QWidget):
             self.notes.append((near, text, time.monotonic()))
 
     def set_caption(self, text: str):
-        self.caption = text.strip()
+        new = text.strip()
+        if new != self.caption:
+            self.caption = new
+            self._fit()
 
     def node_center(self, nid: str) -> QPointF | None:
-        """Global logical point at the node's top-right-ish edge, for the buddy to point at."""
+        """Global logical point near the node's lower-right, for the buddy cursor to point at."""
         if not self.lay:
             return None
         r = self.lay.nodes.get(nid) or self.lay.groups.get(nid)
@@ -194,16 +336,18 @@ class ExplainCanvas(QWidget):
         return QPointF(self.geometry().topLeft()) + p
 
     # ------------------------------------------------------------ geometry
+    def _body(self) -> QRectF:
+        c = self._card()
+        return QRectF(c.left() + PAD, c.top() + HEADER + PAD * 0.6, c.width() - 2 * PAD,
+                      c.height() - HEADER - PAD * 1.4 - self._caption_h())
+
     def _fit(self):
         if not self.lay or self.lay.width <= 0:
             return
-        W, H = self.width(), self.height()
-        top, bottom = 110, 130
-        sx = (W * 0.88) / self.lay.width
-        sy = (H - top - bottom) / self.lay.height
-        self.scale = max(0.45, min(1.45, sx, sy))
+        b = self._body()
+        self.scale = max(0.3, min(1.25, b.width() / self.lay.width, b.height() / self.lay.height))
         dw, dh = self.lay.width * self.scale, self.lay.height * self.scale
-        self.off = QPointF((W - dw) / 2, top + max(0, (H - top - bottom - dh) / 2))
+        self.off = QPointF(b.left() + (b.width() - dw) / 2, b.top() + (b.height() - dh) / 2)
 
     def _map(self, p: QPointF, scale=None, off=None) -> QPointF:
         s = self.scale if scale is None else scale
@@ -215,12 +359,57 @@ class ExplainCanvas(QWidget):
         self._fit()
 
     # ------------------------------------------------------------ input
+    def _corner(self, p: QPointF) -> bool:
+        c = self._card()
+        return c.right() - 22 <= p.x() <= c.right() + 4 and c.bottom() - 22 <= p.y() <= c.bottom() + 4
+
     def mousePressEvent(self, e):  # noqa: N802
         p = e.position()
-        if self.btn_replay.contains(p):
-            self.replay.emit()
+        for name, r in self.btns.items():
+            if r.contains(p):
+                if name == "close":
+                    self.close_canvas()
+                elif name == "replay":
+                    self.replay.emit()
+                elif name == "big":
+                    self.toggle_big()
+                return
+        if self._corner(p):
+            self._resize = (e.globalPosition(), self.geometry())
+        elif p.y() < SHADOW + HEADER:
+            self._drag = e.globalPosition() - QPointF(self.geometry().topLeft())
+
+    def mouseMoveEvent(self, e):  # noqa: N802
+        p = e.position()
+        if self._drag is not None:
+            self.move((e.globalPosition() - self._drag).toPoint())
             return
-        self.close_canvas()
+        if self._resize is not None:
+            start, geo = self._resize
+            d = e.globalPosition() - start
+            self.resize(max(380, int(geo.width() + d.x())), max(280, int(geo.height() + d.y())))
+            return
+        hov = next((n for n, r in self.btns.items() if r.contains(p)), "")
+        if self._corner(p):
+            self.setCursor(Qt.SizeFDiagCursor)
+        elif hov:
+            self.setCursor(Qt.PointingHandCursor)
+        elif p.y() < SHADOW + HEADER:
+            self.setCursor(Qt.OpenHandCursor)
+        else:
+            self.setCursor(Qt.ArrowCursor)
+        if hov != self.hover:
+            self.hover = hov
+
+    def mouseReleaseEvent(self, e):  # noqa: N802
+        if self._drag is not None or self._resize is not None:
+            if not self.big:
+                self.user_geom = self.geometry()
+        self._drag = self._resize = None
+
+    def mouseDoubleClickEvent(self, e):  # noqa: N802
+        if e.position().y() < SHADOW + HEADER:
+            self.toggle_big()
 
     # ------------------------------------------------------------ painting
     def paintEvent(self, _):  # noqa: N802
@@ -228,266 +417,253 @@ class ExplainCanvas(QWidget):
         qp.setRenderHint(QPainter.Antialiasing)
         qp.setRenderHint(QPainter.TextAntialiasing)
         now = time.monotonic()
-        if self.bg is not None:
-            qp.drawImage(QRectF(self.rect()), self.bg)
-        else:
-            qp.fillRect(self.rect(), QColor(20, 18, 17))
-        qp.fillRect(self.rect(), QColor(12, 11, 10, 228))
-        # old scene fading out
+        card = self._card()
+        # shadow + paper
+        for i in range(SHADOW, 0, -2):
+            qp.setPen(Qt.NoPen)
+            qp.setBrush(QColor(0, 0, 0, int(26 * (1 - i / SHADOW) ** 2)))
+            qp.drawRoundedRect(card.adjusted(-i, -i + 3, i, i + 3), 14 + i, 14 + i)
+        qp.setBrush(PAPER)
+        qp.setPen(QPen(QColor(0, 0, 0, 40), 1))
+        qp.drawRoundedRect(card, 14, 14)
+        self._draw_dots(qp, card)
+        qp.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(card, 14, 14)
+        qp.setClipPath(clip)
         if self.old:
-            lay, vis, t0, sc, off = self.old
+            sk, vis, t0, sc, off = self.old
             a = 1 - (now - t0) / 0.35
             if a <= 0:
                 self.old = None
             else:
                 qp.save()
                 qp.setOpacity(a)
-                self._draw_layout(qp, lay, {k: -10 for k in vis}, now, sc, off, title=False)
+                self._draw_sketch(qp, sk, {k: -10 for k in vis}, now, sc, off, "")
                 qp.restore()
-        if self.lay:
-            fade = min(1.0, (now - self.scene_t) / 0.35) if self.old else 1.0
+        if self.sk:
             qp.save()
-            qp.setOpacity(fade)
-            self._draw_layout(qp, self.lay, self.visible, now, self.scale, self.off, title=True)
+            qp.setOpacity(min(1.0, (now - self.scene_t) / 0.35) if self.old else 1.0)
+            self._draw_sketch(qp, self.sk, self.visible, now, self.scale, self.off, self.focus_id)
             qp.restore()
-        self._draw_chrome(qp)
+            self._draw_notes(qp, now)
+        qp.restore()
+        self._draw_chrome(qp, card)
         qp.end()
 
-    def _draw_layout(self, qp, lay: L.Layout, vis: dict, now, scale, off, title=True):
-        def appear(i, dur=0.28):
+    def _draw_dots(self, qp, card):
+        qp.setPen(QPen(QColor(0, 0, 0, 18), 1.6, Qt.SolidLine, Qt.RoundCap))
+        step = 24
+        y = card.top() + HEADER + 12
+        while y < card.bottom() - 6:
+            x = card.left() + 12
+            while x < card.right() - 6:
+                qp.drawPoint(QPointF(x, y))
+                x += step
+            y += step
+
+    @staticmethod
+    def _ink(qp, strokes, pen: QPen):
+        qp.setPen(pen)
+        qp.setBrush(Qt.NoBrush)
+        qp.drawPath(S.to_path(strokes))
+
+    def _draw_sketch(self, qp, sk: Sketch, vis: dict, now, scale, off, focus):
+        lay = sk.lay
+
+        def prog(i, dur):
             t = vis.get(i)
             if t is None or now < t:
                 return 0.0
             return min(1.0, (now - t) / dur)
 
-        if title and lay.info.get("__title__"):
-            qp.setFont(F_TITLE)
-            qp.setPen(TEXT)
-            t = lay.info["__title__"]
-            qp.drawText(QRectF(40, 34, self.width() - 80, 50), t, _opt(t))
-            qp.setPen(QPen(ACCENT, 3, Qt.SolidLine, Qt.RoundCap))
-            qp.drawLine(QPointF(self.width() / 2 - 40, 86), QPointF(self.width() / 2 + 40, 86))
-        focus = self.focus_id if lay is self.lay else ""
-        dim_others = bool(focus)
-        # groups
+        qp.save()
+        qp.translate(off)
+        qp.scale(scale, scale)
+        dim = bool(focus)
+        # groups: dashed pencil frame + label
         for gid, r in lay.groups.items():
-            a = appear(gid, 0.35)
-            if a <= 0:
+            p = prog(gid, 0.5)
+            if p <= 0:
                 continue
-            rr = QRectF(self._map(QPointF(r.x, r.y), scale, off), self._map(QPointF(r.x + r.w, r.y + r.h), scale, off))
             qp.save()
-            qp.setOpacity(qp.opacity() * a * (1.0 if not dim_others or focus == gid else 0.75))
-            qp.setBrush(QColor(255, 255, 255, 12))
-            pen = QPen(QColor(150, 120, 100, 170), 1.6, Qt.DashLine)
-            if focus == gid:
-                pen = QPen(ACCENT2, 2.4)
-            qp.setPen(pen)
-            qp.drawRoundedRect(rr, 18 * scale, 18 * scale)
+            qp.setOpacity(qp.opacity() * (1.0 if not dim or focus == gid else 0.6))
+            qp.setPen(Qt.NoPen)
+            qp.setBrush(QColor(120, 110, 100, int(14 * p)))
+            qp.drawRoundedRect(_qr(r), 10, 10)
+            self._ink(qp, S.partial(sk.shapes[gid]["strokes"], p),
+                      QPen(INK_SOFT, 1.7, Qt.DashLine, Qt.RoundCap, Qt.RoundJoin))
+            lab = str(lay.info[gid].get("label", gid))
             qp.setFont(F_GROUP)
-            qp.setPen(ACCENT2)
-            lab = str(lay.info[gid].get("label", gid)).upper() if not _rtl(str(lay.info[gid].get("label", ""))) \
-                else str(lay.info[gid].get("label", gid))
-            qp.drawText(rr.adjusted(16 * scale, 9 * scale, -16 * scale, 0), lab, _opt(lab, center=False))
+            qp.setPen(INK_SOFT)
+            qp.setOpacity(qp.opacity() * min(1.0, p * 1.6))
+            qp.drawText(_qr(r).adjusted(14, 6, -14, 0), lab, _opt(lab, center=False))
             qp.restore()
-        # edges
-        labels = []
+        # edges: drawn once both ends are visible
+        later = []
         for e in lay.edges:
             ta = vis.get(e.id)
             ts, td = vis.get(e.src), vis.get(e.dst)
             if ta is None and ts is not None and td is not None:
-                ta = max(ts, td) + 0.25          # auto-draw once both ends are visible
+                ta = max(ts, td) + 0.35
             if ta is None or now < ta:
                 continue
-            prog = min(1.0, (now - ta) / 0.45)
-            self._draw_edge(qp, e, prog, scale, off, dim=dim_others and focus not in (e.src, e.dst))
-            if prog >= 1 and e.label:
-                labels.append((e, dim_others and focus not in (e.src, e.dst)))
-        # nodes
-        for nid, r in lay.nodes.items():
-            a = appear(nid)
-            if a <= 0:
-                continue
-            self._draw_node(qp, lay.info[nid], r, a, scale, off, focus == nid, dim_others and focus != nid, now)
-        for e, dim in labels:
-            self._edge_label(qp, lay, e, scale, off, dim)
-        # notes
-        for near, text, t0 in (self.notes if lay is self.lay else []):
-            r = lay.nodes.get(near)
-            if not r:
-                continue
-            a = min(1.0, (now - t0) / 0.3)
-            p = self._map(QPointF(r.x + r.w + 14, r.y), scale, off)
+            p = min(1.0, (now - ta) / 0.55)
+            faded = dim and focus not in (e.src, e.dst)
             qp.save()
-            qp.setOpacity(qp.opacity() * a)
-            qp.setFont(F_SUB)
-            fm = QFontMetricsF(F_SUB)
-            br = fm.boundingRect(QRectF(0, 0, 260, 400), Qt.TextWordWrap, text)
-            box = QRectF(p.x(), p.y(), br.width() + 22, br.height() + 14)
-            if box.right() > self.width() - 10:
-                box.moveRight(self._map(QPointF(r.x - 14, r.y), scale, off).x())
-            qp.setBrush(QColor(60, 48, 40, 235))
-            qp.setPen(QPen(ACCENT2, 1.2))
-            qp.drawRoundedRect(box, 9, 9)
-            qp.setPen(TEXT)
-            qp.drawText(box.adjusted(11, 7, -11, -7), text, _opt(text, center=False))
+            qp.setOpacity(qp.opacity() * (0.4 if faded else 1.0))
+            sh = sk.shapes[e.id]
+            style = Qt.DashLine if e.style == "dashed" else Qt.SolidLine
+            self._ink(qp, S.partial(sh["strokes"], min(1.0, p / 0.85)),
+                      QPen(INK, 1.8, style, Qt.RoundCap, Qt.RoundJoin))
+            if p > 0.85:
+                self._ink(qp, S.partial(sh["heads"], (p - 0.85) / 0.15),
+                          QPen(INK, 2.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
             qp.restore()
+            if p >= 1 and e.label:
+                later.append((e, faded))
+        # nodes: fill, pencil outline, then text
+        for nid, r in lay.nodes.items():
+            p = prog(nid, 0.55)
+            if p <= 0:
+                continue
+            info = lay.info[nid]
+            faded = dim and focus != nid
+            qp.save()
+            qp.setOpacity(qp.opacity() * (0.45 if faded else 1.0))
+            sh = sk.shapes[nid]
+            fill = QColor(FILLS.get(str(info.get("style", "")).lower(), FILLS[""]))
+            fill.setAlpha(int(235 * min(1.0, p * 1.5)))
+            qp.setPen(Qt.NoPen)
+            qp.setBrush(fill)
+            qp.drawPolygon(sh["fill"])
+            self._ink(qp, S.partial(sh["strokes"], p), QPen(INK, 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            if p > 0.35:
+                qp.setOpacity(qp.opacity() * min(1.0, (p - 0.35) / 0.4))
+                self._node_text(qp, info, r)
+            qp.restore()
+        # edge labels on a scrap of paper
+        for e, faded in later:
+            box = sk.label_boxes.get(e.id)
+            if not box:
+                continue
+            qp.save()
+            qp.setOpacity(qp.opacity() * (0.45 if faded else 1.0))
+            qp.setPen(Qt.NoPen)
+            qp.setBrush(QColor(PAPER.red(), PAPER.green(), PAPER.blue(), 235))
+            qp.drawRoundedRect(box, 6, 6)
+            qp.setFont(F_EDGE)
+            qp.setPen(INK_SOFT)
+            qp.drawText(box, Qt.AlignCenter, e.label)
+            qp.restore()
+        # the "this one" marker circle
+        if focus:
+            r = lay.nodes.get(focus) or lay.groups.get(focus)
+            if r is not None:
+                p = min(1.0, (now - self.focus_t) / 0.45)
+                pad = 12 if focus in lay.nodes else 8
+                loop = S.ellipse(_qr(r).adjusted(-pad, -pad * 0.9, pad, pad * 0.9), focus + "o")
+                pen = QPen(ACCENT, 3.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                self._ink(qp, S.partial(loop, p), pen)
+        qp.restore()
 
-    def _draw_node(self, qp, info, r, a, scale, off, focused, dimmed, now):
-        p1 = self._map(QPointF(r.x, r.y), scale, off)
-        rr = QRectF(p1.x(), p1.y(), r.w * scale, r.h * scale)
-        k = 0.9 + 0.1 * (1 - (1 - a) ** 3)
-        c = rr.center()
-        qp.save()
-        qp.setOpacity(qp.opacity() * a * (0.55 if dimmed else 1.0))
-        qp.translate(c)
-        qp.scale(k, k)
-        qp.translate(-c)
-        color = STYLE_COLORS.get(str(info.get("style", "")).lower(), ACCENT)
-        if focused:
-            pulse = 0.5 + 0.5 * math.sin(now * 4)
-            for w, al in ((16, 30), (9, 60)):
-                qp.setPen(QPen(QColor(color.red(), color.green(), color.blue(), int(al + 40 * pulse)), w))
-                qp.setBrush(Qt.NoBrush)
-                qp.drawRoundedRect(rr, 14 * scale, 14 * scale)
-        qp.setPen(Qt.NoPen)
-        qp.setBrush(QColor(0, 0, 0, 90))
-        qp.drawRoundedRect(rr.translated(0, 4 * scale), 14 * scale, 14 * scale)
-        qp.setBrush(CARD)
-        qp.setPen(QPen(color, 2.2 if focused else 1.6))
-        qp.drawRoundedRect(rr, 14 * scale, 14 * scale)
-        # accent strip
-        qp.setPen(Qt.NoPen)
-        qp.setBrush(color)
-        strip = QRectF(rr.left() + 14 * scale, rr.top(), rr.width() - 28 * scale, 3 * scale)
-        qp.drawRoundedRect(strip, 1.5 * scale, 1.5 * scale)
-        # text (laid out at scale 1 then scaled, so wrapping matches the measurement)
-        qp.translate(rr.topLeft())
-        qp.scale(scale, scale)
-        inner = QRectF(0, 0, r.w, r.h).adjusted(18, 13, -18, -12)
+    def _node_text(self, qp, info, r: L.Rect):
+        inner = QRectF(r.x, r.y, r.w, r.h).adjusted(20, 14, -20, -14)
         label, sub, icon = str(info.get("label", "")), str(info.get("sub", "") or ""), str(info.get("icon", "") or "")
-        fl = QFontMetricsF(F_LABEL)
+        fl, fs = QFontMetricsF(F_LABEL), QFontMetricsF(F_SUB)
         lr = fl.boundingRect(QRectF(0, 0, WRAP_W, 1000), Qt.TextWordWrap, label)
-        y = inner.top() + (inner.height() - lr.height() - (QFontMetricsF(F_SUB).boundingRect(
-            QRectF(0, 0, WRAP_W, 1000), Qt.TextWordWrap, sub).height() + 4 if sub else 0)) / 2
-        x = inner.left() + (inner.width() - lr.width() - (34 if icon else 0)) / 2
+        sh = fs.boundingRect(QRectF(0, 0, WRAP_W, 1000), Qt.TextWordWrap, sub).height() + 2 if sub else 0
+        y = inner.top() + (inner.height() - lr.height() - sh) / 2
+        x = inner.left() + (inner.width() - lr.width() - (30 if icon else 0)) / 2
         if icon:
             qp.setFont(F_ICON)
-            qp.setPen(TEXT)
-            qp.drawText(QRectF(x, y - 2, 32, lr.height() + 4), Qt.AlignCenter, icon)
-            x += 34
+            qp.setPen(INK)
+            qp.drawText(QRectF(x, y, 28, lr.height()), Qt.AlignCenter, icon)
+            x += 30
         qp.setFont(F_LABEL)
-        qp.setPen(TEXT)
+        qp.setPen(INK)
         qp.drawText(QRectF(x, y, lr.width() + 2, lr.height()), label, _opt(label))
         if sub:
             qp.setFont(F_SUB)
-            qp.setPen(SUB)
-            qp.drawText(QRectF(inner.left(), y + lr.height() + 4, inner.width(), 400), sub, _opt(sub))
-        qp.restore()
+            qp.setPen(INK_SOFT)
+            qp.drawText(QRectF(inner.left() - 6, y + lr.height() + 2, inner.width() + 12, sh + 4), sub, _opt(sub))
 
-    def _draw_edge(self, qp, e: L.EdgeGeom, prog, scale, off, dim=False):
-        a = self._map(QPointF(*e.p1), scale, off)
-        path = self._edge_path(e, scale, off)
-        n = 40
-        pts = [path.pointAtPercent(i / n * prog) for i in range(n + 1)]
-        part = QPainterPath(pts[0])
-        for p in pts[1:]:
-            part.lineTo(p)
-        qp.save()
-        qp.setOpacity(qp.opacity() * (0.45 if dim else 1.0))
-        style = Qt.DashLine if e.style == "dashed" else Qt.SolidLine
-        qp.setPen(QPen(QColor(217, 119, 87, 60), 7, Qt.SolidLine, Qt.RoundCap))
-        qp.drawPath(part)
-        qp.setPen(QPen(ACCENT2, 2.4, style, Qt.RoundCap))
-        qp.drawPath(part)
-        tip = pts[-1]
-        ang = math.radians(-path.angleAtPercent(max(0.0, min(1.0, prog - 0.001))))
-        self._arrow(qp, tip, ang)
-        if e.both and prog >= 1:
-            self._arrow(qp, a, math.radians(-path.angleAtPercent(0.001)) + math.pi)
-        qp.restore()
-
-    def _edge_path(self, e, scale, off):
-        a = self._map(QPointF(*e.p1), scale, off)
-        b = self._map(QPointF(*e.p2), scale, off)
-        path = QPainterPath(a)
-        via = getattr(e, "via", None)
-        if via:
-            v = self._map(QPointF(*via), scale, off)
-            if e.vertical:
-                path.cubicTo(QPointF(a.x(), (a.y() + v.y()) / 2), QPointF(v.x(), (a.y() + v.y()) / 2), v)
-                path.cubicTo(QPointF(v.x(), (v.y() + b.y()) / 2), QPointF(b.x(), (v.y() + b.y()) / 2), b)
-            else:
-                path.cubicTo(QPointF((a.x() + v.x()) / 2, a.y()), QPointF((a.x() + v.x()) / 2, v.y()), v)
-                path.cubicTo(QPointF((v.x() + b.x()) / 2, v.y()), QPointF((v.x() + b.x()) / 2, b.y()), b)
-        elif e.vertical:
-            my = (a.y() + b.y()) / 2
-            path.cubicTo(QPointF(a.x(), my), QPointF(b.x(), my), b)
-        else:
-            mx = (a.x() + b.x()) / 2
-            path.cubicTo(QPointF(mx, a.y()), QPointF(mx, b.y()), b)
-        return path
-
-    def _edge_label(self, qp, lay, e, scale, off, dim):
-        qp.save()
-        qp.setOpacity(qp.opacity() * (0.45 if dim else 1.0))
-        path = self._edge_path(e, scale, off)
-        qp.setFont(F_EDGE)
-        fm = QFontMetricsF(F_EDGE)
-        w = fm.horizontalAdvance(e.label) + 18
-        rects = []
-        for r in lay.nodes.values():
-            tl = self._map(QPointF(r.x, r.y), scale, off)
-            rects.append(QRectF(tl.x() - 4, tl.y() - 4, r.w * scale + 8, r.h * scale + 8))
-        box = None
-        for t in (0.5, 0.4, 0.6, 0.3, 0.7, 0.22, 0.78, 0.15, 0.85):
-            mid = path.pointAtPercent(t)
-            cand = QRectF(mid.x() - w / 2, mid.y() - 12, w, 24)
-            if not any(cand.intersects(r) for r in rects):
-                box = cand
-                break
-        if box is None:
-            mid = path.pointAtPercent(0.5)
-            box = QRectF(mid.x() - w / 2, mid.y() - 12, w, 24)
-        qp.setPen(QPen(QColor(217, 119, 87, 150), 1))
-        qp.setBrush(QColor(28, 25, 23, 240))
-        qp.drawRoundedRect(box, 12, 12)
-        qp.setPen(SUB)
-        qp.drawText(box, Qt.AlignCenter, e.label)
-        qp.restore()
-
-    def _arrow(self, qp, tip: QPointF, ang: float):
-        s = 11
-        l = QPointF(tip.x() - s * math.cos(ang) + s * 0.55 * math.sin(ang), tip.y() - s * math.sin(ang) - s * 0.55 * math.cos(ang))
-        r = QPointF(tip.x() - s * math.cos(ang) - s * 0.55 * math.sin(ang), tip.y() - s * math.sin(ang) + s * 0.55 * math.cos(ang))
-        qp.setPen(Qt.NoPen)
-        qp.setBrush(ACCENT2)
-        qp.drawPolygon(QPolygonF([tip, l, r]))
-
-    def _draw_chrome(self, qp):
-        W, H = self.width(), self.height()
-        if self.caption:
-            qp.setFont(F_CAPTION)
-            fm = QFontMetricsF(F_CAPTION)
-            br = fm.boundingRect(QRectF(0, 0, min(1100, W - 160), 400), Qt.TextWordWrap, self.caption)
-            box = QRectF((W - br.width()) / 2 - 22, H - 70 - br.height(), br.width() + 44, br.height() + 22)
+    def _draw_notes(self, qp, now):
+        if not self.lay:
+            return
+        body = self._body()
+        for k, (near, text, t0) in enumerate(self.notes):
+            r = self.lay.nodes.get(near)
+            if not r:
+                continue
+            a = min(1.0, (now - t0) / 0.3)
+            qp.save()
+            qp.setOpacity(a)
+            qp.setFont(F_NOTE)
+            fm = QFontMetricsF(F_NOTE)
+            br = fm.boundingRect(QRectF(0, 0, 190, 400), Qt.TextWordWrap, text)
+            w, h = br.width() + 22, br.height() + 16
+            right = self._map(QPointF(r.x + r.w, r.y))
+            left = self._map(QPointF(r.x, r.y))
+            x = right.x() + 10 if right.x() + 10 + w <= body.right() + PAD * 0.6 else left.x() - 10 - w
+            x = max(body.left() - PAD * 0.6, x)
+            y = max(body.top() - 6, min(right.y() - 14, body.bottom() - h))
+            box = QRectF(x, y, w, h)
+            c = box.center()
+            qp.translate(c)
+            qp.rotate(-2.5 if k % 2 == 0 else 2)
+            qp.translate(-c)
             qp.setPen(Qt.NoPen)
-            qp.setBrush(QColor(0, 0, 0, 150))
-            qp.drawRoundedRect(box, 12, 12)
-            qp.setPen(TEXT)
-            qp.drawText(box.adjusted(22, 11, -22, -11), self.caption, _opt(self.caption))
-        qp.setFont(F_BTN)
-        fm = QFontMetricsF(F_BTN)
-        x = W - 24
-        for attr, label in (("btn_close", "✕  Close"), ("btn_replay", "↻  Replay")):
-            w = fm.horizontalAdvance(label) + 28
-            r = QRectF(x - w, 22, w, 34)
-            setattr(self, attr, r)
-            qp.setPen(QPen(QColor(255, 255, 255, 60), 1))
-            qp.setBrush(QColor(40, 36, 33, 220))
-            qp.drawRoundedRect(r, 17, 17)
-            qp.setPen(TEXT)
-            qp.drawText(r, Qt.AlignCenter, label)
-            x -= w + 10
-        if self.hint:
-            qp.setPen(QColor(255, 255, 255, 110))
-            qp.drawText(QRectF(0, H - 34, W - 24, 24), Qt.AlignRight | Qt.AlignVCenter, self.hint)
+            qp.setBrush(QColor(0, 0, 0, 30))
+            qp.drawRect(box.translated(2, 3))
+            qp.setBrush(NOTE)
+            qp.drawRect(box)
+            qp.setPen(INK)
+            qp.drawText(box.adjusted(11, 8, -11, -8), text, _opt(text, center=False))
+            qp.restore()
+
+    def _draw_chrome(self, qp, card: QRectF):
+        # top bar: title + buttons
+        qp.setFont(F_TITLE)
+        qp.setPen(INK)
+        btn_w = 34
+        x = card.right() - 10
+        self.btns = {}
+        for name, glyph in (("close", "✕"), ("big", "⤢" if not self.big else "⤡"), ("replay", "↻")):
+            r = QRectF(x - btn_w, card.top() + 6, btn_w, 30)
+            self.btns[name] = r
+            if self.hover == name:
+                qp.setPen(Qt.NoPen)
+                qp.setBrush(QColor(0, 0, 0, 22))
+                qp.drawRoundedRect(r, 8, 8)
+            qp.setFont(F_BTN)
+            qp.setPen(INK_SOFT)
+            qp.drawText(r, Qt.AlignCenter, glyph)
+            x -= btn_w + 2
+        title = self.title or "Explaining…"
+        qp.setFont(F_TITLE)
+        qp.setPen(INK)
+        tr = QRectF(card.left() + 18, card.top() + 4, x - card.left() - 26, HEADER - 6)
+        fm = QFontMetricsF(F_TITLE)
+        qp.drawText(tr, Qt.AlignVCenter | (Qt.AlignRight if _rtl(title) else Qt.AlignLeft),
+                    fm.elidedText(title, Qt.ElideRight, tr.width()))
+        # pencil underline below the header
+        qp.save()
+        under = S.line(QPointF(card.left() + 16, card.top() + HEADER), QPointF(card.right() - 16, card.top() + HEADER),
+                       "header", rough=0.8, double=False)
+        self._ink(qp, under, QPen(QColor(0, 0, 0, 45), 1.3, Qt.SolidLine, Qt.RoundCap))
+        qp.restore()
+        # caption (what Buddy is saying)
+        if self.caption:
+            ch = self._caption_h()
+            box = QRectF(card.left() + 12, card.bottom() - ch - 8, card.width() - 24, ch)
+            qp.setPen(Qt.NoPen)
+            qp.setBrush(CHROME)
+            qp.drawRoundedRect(box, 10, 10)
+            qp.setFont(F_CAPTION)
+            qp.setPen(QColor(246, 241, 236))
+            qp.drawText(box.adjusted(PAD - 12, 9, -(PAD - 12), -9), self.caption, _opt(self.caption))
+        # resize grip
+        qp.setPen(QPen(QColor(0, 0, 0, 60), 1.4, Qt.SolidLine, Qt.RoundCap))
+        for d in (6, 11):
+            qp.drawLine(QPointF(card.right() - d, card.bottom() - 4), QPointF(card.right() - 4, card.bottom() - d))

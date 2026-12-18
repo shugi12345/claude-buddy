@@ -37,6 +37,7 @@ def poll():
         t["asked"], t["t0"] = True, time.time()
         note(f"asking: {question}")
         a.ask(question, appmod.detect_lang(question), via="voice")
+        QTimer.singleShot(15000, lambda: a.canvas.grab().save(os.path.join(out, "real_explain_mid.png")))
         return
     if t["first_audio"] and not (a.session.busy or a.speech.busy()) and not t["shot"]:
         t["shot"] = True

@@ -40,15 +40,7 @@ class SettingsDialog(QDialog):
         self.ptt.setToolTip("Hold these keys while you speak, e.g. Ctrl+Win, RightAlt, F8, Ctrl+Shift")
         f1.addRow("Hold to talk:", self.ptt)
         self.mic = QComboBox()
-        self.mic.addItem("Automatic (skips virtual mics)", "")
-        try:
-            from .audio_in import list_mics
-            for m in list_mics():
-                self.mic.addItem(m, m)
-        except Exception:  # noqa: BLE001
-            pass
-        i = self.mic.findData(s.mic_name)
-        self.mic.setCurrentIndex(max(0, i))
+        self.reload_mics(s.mic_name)
         f1.addRow("Microphone:", self.mic)
         self.stt_model = QComboBox()
         for name, desc in STT_MODELS:
@@ -212,6 +204,30 @@ class SettingsDialog(QDialog):
         bb.accepted.connect(self._save)
         bb.rejected.connect(self.reject)
         top.addWidget(bb)
+
+    def on_devices_changed(self, kind: str, _name: str = ""):
+        if kind == "mic":
+            self.reload_mics(self.mic.currentData() or "")
+
+    def reload_mics(self, keep: str = ""):
+        """Fill the microphone list; called again when a mic is plugged in or removed."""
+        self.mic.blockSignals(True)
+        self.mic.clear()
+        self.mic.addItem("Automatic (skips virtual mics)", "")
+        try:
+            from . import audio_devices
+            from .audio_in import list_mics
+            audio_devices.refresh()
+            for m in list_mics():
+                self.mic.addItem(m, m)
+        except Exception:  # noqa: BLE001
+            pass
+        i = self.mic.findData(keep)
+        if keep and i < 0:
+            self.mic.addItem(f"{keep} (not connected)", keep)
+            i = self.mic.count() - 1
+        self.mic.setCurrentIndex(max(0, i))
+        self.mic.blockSignals(False)
 
     def set_account(self, text: str):
         self.acct_label.setText(text)

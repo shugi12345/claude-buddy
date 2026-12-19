@@ -22,6 +22,7 @@ import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import QObject, Signal
 
+from . import audio_devices
 from .protocol import SentenceChunker
 
 log = logging.getLogger(__name__)
@@ -270,20 +271,30 @@ class SpeechOut(QObject):
             time.sleep(0.03)
 
     def _play(self, pcm: np.ndarray, rate: int, gen: int):
+        """Play on the current default output. If the device goes away mid-sentence (headphones
+        unplugged), reload the device list and carry on from the same spot on the new default."""
         block = int(rate * 0.05)
-        try:
-            with sd.OutputStream(samplerate=rate, channels=1, dtype="int16") as out:
-                for i in range(0, len(pcm), block):
-                    if gen != self.gen or self._stop.is_set():
-                        out.abort()
-                        return
-                    b = pcm[i:i + block]
-                    out.write(b.reshape(-1, 1))
-                    if len(b):
-                        self.level.emit(min(1.0, float(np.sqrt(np.mean((b / 32768.0) ** 2))) * 6))
-        except Exception as e:  # noqa: BLE001
-            log.warning("audio output failed: %s", e)
-            self._wait(len(pcm) / rate, gen)
+        pos = 0
+        for attempt in range(3):
+            if attempt:
+                audio_devices.mark_dirty()
+                audio_devices.refresh()
+            try:
+                with audio_devices.using(), sd.OutputStream(samplerate=rate, channels=1, dtype="int16") as out:
+                    while pos < len(pcm):
+                        if gen != self.gen or self._stop.is_set():
+                            out.abort()
+                            return
+                        b = pcm[pos:pos + block]
+                        out.write(b.reshape(-1, 1))
+                        pos += len(b)
+                        if len(b):
+                            self.level.emit(min(1.0, float(np.sqrt(np.mean((b / 32768.0) ** 2))) * 6))
+                return
+            except Exception as e:  # noqa: BLE001
+                log.warning("audio output failed (try %d, at %.1fs): %s", attempt + 1, pos / rate, e)
+                pos = max(0, pos - rate // 2)       # repeat the last half second
+        self._wait((len(pcm) - pos) / rate, gen)
 
 
 def synth_blocking(text: str, voice: str) -> tuple[np.ndarray, int]:

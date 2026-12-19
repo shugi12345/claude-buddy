@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 
 import numpy as np
 import sounddevice as sd
+
+from . import audio_devices
 
 log = logging.getLogger(__name__)
 RATE = 16000
@@ -80,31 +83,57 @@ class Recorder:
         self.device_name = ""
         self._lock = threading.Lock()
         self.error = ""
+        self.lost = False         # the mic disappeared (unplugged) while recording
 
     def start(self, preferred: str = "") -> bool:
         self.stop_now()
         self.frames = []
         self.level = 0.0
         self.error = ""
+        self.lost = False
+        err = None
+        for attempt in range(2):
+            if attempt:
+                # The device list may be stale (a mic unplugged or added without a notification): reload it.
+                audio_devices.refresh(force=True)
+            try:
+                if self._open(preferred):
+                    return True
+                err = None
+            except Exception as e:  # noqa: BLE001
+                err = e
+                log.warning("mic open failed (try %d): %s", attempt + 1, e)
+        if err is None:
+            self.error = "No microphone found. Plug one in, or pick one in Settings."
+        elif sys.platform == "win32":
+            self.error = ("Couldn't open the microphone. Check Windows Settings > Privacy > Microphone "
+                          f"('Let desktop apps access your microphone'). ({err})")
+        else:
+            self.error = f"Couldn't open the microphone. Check your sound settings. ({err})"
+        return False
+
+    def _open(self, preferred: str) -> bool:
+        audio_devices.stream_opened()
         try:
             idx = pick_device(preferred)
             if idx is None:
-                self.error = "No microphone found."
+                audio_devices.stream_closed()
                 return False
             dev = sd.query_devices(idx)
-            self.device_name = dev["name"]
+            name = dev["name"]
             self.rate = int(dev["default_samplerate"]) or 48000
-            self.stream = sd.InputStream(device=idx, samplerate=self.rate, channels=1, dtype="float32",
-                                         blocksize=int(self.rate * 0.03), callback=self._cb)
-            self.stream.start()
-            log.info("mic open: %s @ %d Hz", self.device_name, self.rate)
-            return True
-        except Exception as e:  # noqa: BLE001
-            log.warning("mic open failed: %s", e)
-            self.error = ("Couldn't open the microphone. Check Windows Settings > Privacy > Microphone "
-                          f"('Let desktop apps access your microphone'). ({e})")
-            self.stream = None
-            return False
+            stream = sd.InputStream(device=idx, samplerate=self.rate, channels=1, dtype="float32",
+                                    blocksize=int(self.rate * 0.03), callback=self._cb)
+            stream.start()
+        except Exception:
+            audio_devices.stream_closed()
+            raise
+        if preferred and preferred.lower() not in name.lower():
+            log.info("chosen mic %r isn't connected; using %s", preferred, name)
+        self.stream = stream
+        self.device_name = name
+        log.info("mic open: %s @ %d Hz", name, self.rate)
+        return True
 
     def _cb(self, indata, frames, t, status):
         x = indata[:, 0].copy()
@@ -118,6 +147,15 @@ class Recorder:
         """Keep recording a short tail so the last word isn't cut, then return 16 kHz audio."""
         if self.stream is not None and tail > 0:
             time.sleep(tail)
+        s = self.stream
+        if s is not None:
+            try:
+                self.lost = not s.active
+            except Exception:  # noqa: BLE001
+                self.lost = True
+            if self.lost:
+                log.warning("mic stopped while recording (unplugged?)")
+                audio_devices.mark_dirty()
         self.stop_now()
         with self._lock:
             audio = np.concatenate(self.frames) if self.frames else np.zeros(0, np.float32)
@@ -133,6 +171,7 @@ class Recorder:
                 s.close()
             except Exception:  # noqa: BLE001
                 pass
+            audio_devices.stream_closed()
 
     def cancel(self):
         self.stop_now()

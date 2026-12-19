@@ -22,6 +22,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from . import __version__, capture, refine, screen, snap, winutil
 from .plat import IS_WIN, popen_flags
+from .audio_devices import DeviceWatcher
 from .audio_in import Recorder
 from .buddy import Buddy
 from .canvas import ExplainCanvas
@@ -199,6 +200,8 @@ class App(QObject):
         self.speech.level.connect(lambda v: setattr(self.buddy, "level", v))
         self.speech.notice.connect(self._notice)
         self.recorder = Recorder()
+        self.devices = DeviceWatcher(self)
+        self.devices.changed.connect(self._on_audio_devices)
         self.stt = Transcriber(self.s.stt_model, self.s.stt_device)
         try:
             self.hooks = Hooks(self.s.ptt_combo)
@@ -423,6 +426,9 @@ class App(QObject):
 
     def _transcribe_worker(self):
         audio = self.recorder.stop(tail=0.25)
+        if self.recorder.lost and len(audio) < 16000 * 0.5:
+            self.br.stt_error.emit("The microphone disconnected while you were talking. Try again.")
+            return
         try:
             hint = self.guide.step.get("text", "") if self.guide.active else ""
             text, lang = self.stt.transcribe(audio, hint=hint)
@@ -799,6 +805,17 @@ class App(QObject):
         if self.pending:
             self.pending = None
 
+    def _on_audio_devices(self, kind: str, name: str):
+        """A mic or speaker was plugged in / removed / made the default while Buddy was running."""
+        if not name:
+            return
+        if kind == "mic" and self.s.mic_name:
+            from .audio_in import list_mics
+            if any(self.s.mic_name.lower() in m.lower() for m in list_mics()):
+                return          # the user picked a specific mic and it's still there
+        icon = "🎤" if kind == "mic" else "🔊"
+        self.buddy.caption(f"{icon} Now using {name}", 3)
+
     def _notice(self, msg: str):
         self.panel.add_note(msg)
 
@@ -1149,9 +1166,12 @@ class App(QObject):
         before_stt = (self.s.stt_model, self.s.stt_device)
         before_hands = (self.s.hands_model, self.s.hands_simple_model, self.s.allowed_folders, self.s.confirm_timeout)
         dlg = SettingsDialog(self.s)
+        self.devices.changed.connect(dlg.on_devices_changed)
         dlg.sign_in.connect(self.sign_in)
         dlg.check_auth.connect(self._check_auth)
-        if not dlg.exec():
+        ok = dlg.exec()
+        self.devices.changed.disconnect(dlg.on_devices_changed)
+        if not ok:
             return
         self.s.save()
         self._register_hotkeys()

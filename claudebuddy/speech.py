@@ -46,14 +46,54 @@ def reading_time(text: str) -> float:
     return min(8.0, 0.35 + len(text) * 0.055)
 
 
+class PCMStream:
+    """Audio that is still arriving: the player starts on the first slice instead of the whole sentence."""
+
+    def __init__(self, rate: int = 24000):
+        self.rate = rate
+        self.parts: list[np.ndarray] = []
+        self.n = 0
+        self.done = False
+        self.failed = False
+        self.cv = threading.Condition()
+
+    def add(self, pcm: np.ndarray, rate: int | None = None):
+        with self.cv:
+            if rate:
+                self.rate = rate
+            if len(pcm):
+                self.parts.append(pcm)
+                self.n += len(pcm)
+            self.cv.notify_all()
+
+    def finish(self, failed: bool = False):
+        with self.cv:
+            self.done = True
+            self.failed = failed and self.n == 0
+            self.cv.notify_all()
+
+    def wait_for(self, samples: int, timeout: float) -> bool:
+        """True once `samples` are buffered or the stream ended (False = timed out)."""
+        with self.cv:
+            return self.cv.wait_for(lambda: self.n >= samples or self.done, timeout)
+
+    def all(self) -> np.ndarray:
+        with self.cv:
+            return np.concatenate(self.parts) if self.parts else np.zeros(0, np.int16)
+
+
+MP3_FRAME = 1152          # samples per MP3 frame; the last couple of frames of a partial file are held back
+
+
 class _Item:
-    __slots__ = ("kind", "text", "cmd", "future", "pcm", "rate")
+    __slots__ = ("kind", "text", "cmd", "future", "pcm", "rate", "stream")
 
     def __init__(self, kind, text="", cmd=None):
         self.kind, self.text, self.cmd = kind, text, cmd
         self.future = None
         self.pcm = None
         self.rate = 24000
+        self.stream: PCMStream | None = None
 
 
 class SpeechOut(QObject):
@@ -75,6 +115,7 @@ class SpeechOut(QObject):
         self._edge_ok = True
         self._sapi_warned = False
         self._busy = False
+        self._last_edge = 0.0
         self.loop = asyncio.new_event_loop()
         self._sem = None
         threading.Thread(target=self._run_loop, daemon=True).start()
@@ -129,10 +170,27 @@ class SpeechOut(QObject):
             pass
 
     # ------------------------------------------------------------ synthesis
+    def warm(self):
+        """Open a connection to the online voice ahead of time, so the first answer after start-up or a
+        long pause doesn't wait for it (that first connection takes ~3 s instead of ~0.8 s)."""
+        if not self.s.speak_answers or not self._edge_ok or time.monotonic() - self._last_edge < 120:
+            return
+        self._last_edge = time.monotonic()
+        asyncio.run_coroutine_threadsafe(self._warm(), self.loop)
+
+    async def _warm(self):
+        try:
+            import edge_tts
+            async for _ch in edge_tts.Communicate(".", self.s.voice_en).stream():
+                pass
+        except Exception as e:  # noqa: BLE001
+            log.debug("voice warm-up failed: %s", e)
+
     def _enqueue_speech(self, text: str):
         it = _Item("speech", text=text)
         if self.s.speak_answers:
-            it.future = asyncio.run_coroutine_threadsafe(self._synth(text), self.loop)
+            it.stream = PCMStream()
+            it.future = asyncio.run_coroutine_threadsafe(self._synth(text, it.stream), self.loop)
         self.record.append(it)
         self.q.put((self.gen, it))
 
@@ -144,35 +202,68 @@ class SpeechOut(QObject):
     def voice_for(self, text: str) -> str:
         return self.s.voice_he if is_hebrew(text) else self.s.voice_en
 
-    async def _synth(self, text: str):
-        while self._sem is None:
-            await asyncio.sleep(0.01)
-        async with self._sem:
-            if self._edge_ok or time.time() % 60 < 1:   # retry Edge now and then after a failure
-                try:
-                    return await asyncio.wait_for(self._edge(text), timeout=12)
-                except Exception as e:  # noqa: BLE001
-                    log.warning("edge-tts failed (%s); using Windows voices", e)
-                    if self._edge_ok:
-                        self.notice.emit("Online voice unavailable - using the built-in Windows voice.")
-                    self._edge_ok = False
-            return await asyncio.get_running_loop().run_in_executor(None, self._sapi, text)
+    async def _synth(self, text: str, stream: PCMStream | None = None):
+        stream = stream or PCMStream()
+        try:
+            while self._sem is None:
+                await asyncio.sleep(0.01)
+            async with self._sem:
+                if self._edge_ok or time.time() % 60 < 1:   # retry Edge now and then after a failure
+                    try:
+                        out = await asyncio.wait_for(self._edge(text, stream), timeout=12)
+                        stream.finish()
+                        return out
+                    except Exception as e:  # noqa: BLE001
+                        if stream.n:                        # part of it already playing: keep that
+                            log.warning("edge-tts stopped mid-sentence (%s)", e)
+                            stream.finish()
+                            return stream.all(), stream.rate
+                        log.warning("edge-tts failed (%s); using Windows voices", e)
+                        if self._edge_ok:
+                            self.notice.emit("Online voice unavailable - using the built-in Windows voice.")
+                        self._edge_ok = False
+                pcm, rate = await asyncio.get_running_loop().run_in_executor(None, self._sapi, text)
+                stream.add(pcm, rate)
+                stream.finish()
+                return pcm, rate
+        except BaseException:
+            stream.finish(failed=True)
+            raise
 
-    async def _edge(self, text: str):
+    async def _edge(self, text: str, stream: PCMStream):
+        """Stream the MP3 from the online voice and hand decoded audio to the player as it arrives."""
         import edge_tts
         import miniaudio
         rate = f"{self.s.speech_rate:+d}%"
         com = edge_tts.Communicate(text, self.voice_for(text), rate=rate)
         buf = bytearray()
+        sent = 0
+        last_dec = 0
+
+        def decode(final: bool):
+            nonlocal sent
+            dec = miniaudio.decode(bytes(buf), output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1,
+                                   sample_rate=24000)
+            pcm = np.frombuffer(dec.samples.tobytes(), dtype=np.int16)
+            upto = len(pcm) if final else max(0, len(pcm) - 2 * MP3_FRAME)
+            if upto > sent:
+                stream.add(pcm[sent:upto].copy(), 24000)
+                sent = upto
         async for ch in com.stream():
             if ch["type"] == "audio":
                 buf += ch["data"]
+                if len(buf) - last_dec >= 3000:          # ~0.5 s of audio
+                    last_dec = len(buf)
+                    try:
+                        decode(False)
+                    except Exception:  # noqa: BLE001
+                        pass                              # not enough frames yet
         if not buf:
             raise RuntimeError("no audio returned")
         self._edge_ok = True
-        dec = miniaudio.decode(bytes(buf), output_format=miniaudio.SampleFormat.SIGNED16, nchannels=1,
-                               sample_rate=24000)
-        return np.frombuffer(dec.samples.tobytes(), dtype=np.int16), 24000
+        self._last_edge = time.monotonic()
+        decode(True)
+        return stream.all(), 24000
 
     def _sapi(self, text: str):
         if sys.platform != "win32":
@@ -241,23 +332,28 @@ class SpeechOut(QObject):
             if it.kind == "end":
                 self.turn_done.emit(int(it.text))
                 continue
-            # speech: wait for the audio first so the caption and the voice start together
+            # speech: wait for the first slice of audio so the caption and the voice start together
             self._busy = True
-            pcm, rate = it.pcm, it.rate
-            if pcm is None and it.future is not None:
-                try:
-                    pcm, rate = it.future.result(timeout=20)
-                    it.pcm, it.rate = pcm, rate
-                except Exception as e:  # noqa: BLE001
-                    log.warning("synthesis failed: %s", e)
-                    pcm = None
+            pcm, rate, stream = it.pcm, it.rate, None
+            if pcm is None and it.stream is not None:
+                st = it.stream
+                st.wait_for(int(st.rate * 0.35), 20)
+                if st.done and st.n:
+                    pcm, rate = st.all(), st.rate
+                elif st.n:
+                    stream = st
             if gen != self.gen:
                 self._busy = False
                 continue
             self.speaking.emit(it.text)
-            if pcm is None or not self.s.speak_answers:
+            if stream is not None:
+                self._play_stream(stream, gen)
+                if stream.done and stream.n:
+                    it.pcm, it.rate = stream.all(), stream.rate      # for replay
+            elif pcm is None or not self.s.speak_answers:
                 self._wait(reading_time(it.text), gen)
             else:
+                it.pcm, it.rate = pcm, rate
                 self._play(pcm, rate, gen)
             self.level.emit(0.0)
             self._busy = False
@@ -269,6 +365,42 @@ class SpeechOut(QObject):
         end = time.monotonic() + secs
         while time.monotonic() < end and gen == self.gen and not self._stop.is_set():
             time.sleep(0.03)
+
+    def _play_stream(self, st: PCMStream, gen: int):
+        """Play audio that is still arriving. If the connection stalls we wait (the device plays silence)."""
+        rate = st.rate
+        block = int(rate * 0.05)
+        pos = 0
+        try:
+            with audio_devices.using(), sd.OutputStream(samplerate=rate, channels=1, dtype="int16") as out:
+                cur, cur_i, cur_off = None, 0, 0
+                while True:
+                    if gen != self.gen or self._stop.is_set():
+                        out.abort()
+                        return
+                    with st.cv:
+                        if cur_i < len(st.parts):
+                            cur = st.parts[cur_i]
+                        else:
+                            cur = None
+                            if st.done:
+                                break
+                            st.cv.wait(0.1)
+                            continue
+                    b = cur[cur_off:cur_off + block]
+                    cur_off += len(b)
+                    if cur_off >= len(cur):
+                        cur_i, cur_off = cur_i + 1, 0
+                    if len(b):
+                        out.write(b.reshape(-1, 1))
+                        pos += len(b)
+                        self.level.emit(min(1.0, float(np.sqrt(np.mean((b / 32768.0) ** 2))) * 6))
+        except Exception as e:  # noqa: BLE001
+            log.warning("audio output failed while streaming (at %.1fs): %s", pos / rate, e)
+            st.wait_for(1 << 62, 15)
+            rest = st.all()[max(0, pos - rate // 2):]
+            if len(rest):
+                self._play(rest, rate, gen)
 
     def _play(self, pcm: np.ndarray, rate: int, gen: int):
         """Play on the current default output. If the device goes away mid-sentence (headphones

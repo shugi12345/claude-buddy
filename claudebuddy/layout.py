@@ -2,7 +2,12 @@
 
 Pure Python, deterministic, no overlaps by construction (things are placed in rows/columns).
 Layouts: layers (top->down), flow (left->right), timeline (one row in order), compare (groups as
-columns), grid, hub (one center with spokes). Groups become boxes with their members inside.
+columns), grid, hub (one center with spokes), cycle (a loop around a circle), stack (equal-width layers
+on top of each other). Groups become boxes with their members inside.
+
+Besides plain boxes a node can be a table, a list, a bar chart or a code snippet ("type"), and boxes can
+have other shapes (round, circle, diamond, database, cloud, document). Their insides are measured by the
+canvas; to the layout they're just rectangles.
 """
 from __future__ import annotations
 
@@ -10,6 +15,86 @@ import math
 from dataclasses import dataclass, field
 
 MAX_NODES = 12
+SHAPES = ("box", "round", "circle", "diamond", "db", "cloud", "doc")
+TYPES = ("box", "table", "list", "bars", "code")
+LAYOUTS = ("layers", "flow", "timeline", "compare", "grid", "hub", "cycle", "stack")
+ALIASES = {"tree": "layers", "hierarchy": "layers", "steps": "flow", "pipeline": "flow", "sequence": "timeline",
+           "circle": "cycle", "loop": "cycle", "layered": "stack", "table": "grid"}
+
+
+def _txt(v, n: int) -> str:
+    return str(v if v is not None else "").replace("\n", " ").strip()[:n]
+
+
+def clean_rich(n: dict) -> dict:
+    """Validate a node's type-specific content so the drawing code never has to guess."""
+    t = str(n.get("type", "box") or "box").lower()
+    t = {"chart": "bars", "bar": "bars", "bullets": "list", "steps": "list", "snippet": "code"}.get(t, t)
+    if t not in TYPES:
+        t = "box"
+    n["type"] = t
+    sh = str(n.get("shape", "box") or "box").lower()
+    sh = {"rounded": "round", "pill": "round", "ellipse": "circle", "oval": "circle", "decision": "diamond",
+          "database": "db", "cylinder": "db", "storage": "db", "document": "doc", "file": "doc"}.get(sh, sh)
+    n["shape"] = sh if sh in SHAPES and t == "box" else "box"
+    if t == "table":
+        cols = [_txt(c, 40) for c in (n.get("cols") or n.get("columns") or [])][:6]
+        rows = []
+        for r in (n.get("rows") or [])[:10]:
+            r = list(r.values()) if isinstance(r, dict) else (r if isinstance(r, list) else [r])
+            rows.append([_txt(c, 80) for c in r])
+        width = max([len(cols)] + [len(r) for r in rows] + [1])
+        width = min(width, 6)
+        if cols:
+            cols += [""] * (width - len(cols))
+        n["cols"] = cols
+        n["rows"] = [(r + [""] * width)[:width] for r in rows]
+        if not n["rows"] and not cols:
+            n["type"] = "box"
+    elif t == "list":
+        n["items"] = [_txt(i, 120) for i in (n.get("items") or []) if _txt(i, 120)][:9]
+        n["numbered"] = bool(n.get("numbered", False))
+        if not n["items"]:
+            n["type"] = "box"
+    elif t == "bars":
+        bars = []
+        for b in (n.get("bars") or n.get("data") or [])[:9]:
+            if isinstance(b, dict):
+                lab, val = b.get("label", ""), b.get("value", 0)
+            elif isinstance(b, (list, tuple)) and len(b) >= 2:
+                lab, val = b[0], b[1]
+            else:
+                continue
+            try:
+                val = float(val)
+            except (TypeError, ValueError):
+                continue
+            bars.append({"label": _txt(lab, 24), "value": max(0.0, val), "style": str(b.get("style", "")) if
+                         isinstance(b, dict) else ""})
+        n["bars"] = bars
+        n["unit"] = _txt(n.get("unit", ""), 8)
+        if not bars:
+            n["type"] = "box"
+    elif t == "code":
+        lines = str(n.get("code", "") or "").replace("\t", "    ").replace("\r", "").split("\n")
+        n["code_lines"] = [ln.rstrip()[:72] for ln in lines][:16]
+        while n["code_lines"] and not n["code_lines"][-1].strip():
+            n["code_lines"].pop()
+        if not n["code_lines"]:
+            n["type"] = "box"
+    return n
+
+
+def parts(n: dict) -> int:
+    """How many revealable pieces a rich node has (table rows, list items, bars)."""
+    t = n.get("type")
+    if t == "table":
+        return len(n.get("rows", []))
+    if t == "list":
+        return len(n.get("items", []))
+    if t == "bars":
+        return len(n.get("bars", []))
+    return 0
 GAP_MAIN = 96      # between ranks (room for edge labels)
 GAP_CROSS = 56     # between siblings in a rank
 GROUP_PAD = 22
@@ -52,6 +137,7 @@ class EdgeGeom:
     both: bool = False
     via: tuple | None = None   # detour point when the direct route would cross another box
     loop: bool = False         # route as a C-shaped loop around the side (via = how far out it goes)
+    arc: bool = False          # one smooth arc through `via` (cycle diagrams)
 
 
 @dataclass
@@ -91,7 +177,9 @@ def normalize(scene: dict) -> dict:
         seen.add(nid)
         n = dict(n)
         n["id"] = nid
+        n["_titled"] = bool(str(n.get("label", "") or "").strip())
         n.setdefault("label", nid)
+        clean_rich(n)
         nodes.append(n)
         if len(nodes) >= MAX_NODES:
             break
@@ -124,7 +212,8 @@ def normalize(scene: dict) -> dict:
         e["from"], e["to"] = a, b
         edges.append(e)
     kind = str(scene.get("layout", "layers")).lower()
-    if kind not in ("layers", "flow", "timeline", "compare", "grid", "hub"):
+    kind = ALIASES.get(kind, kind)
+    if kind not in LAYOUTS:
         kind = "layers"
     return {"title": str(scene.get("title", "") or ""), "layout": kind, "nodes": nodes, "groups": groups,
             "edges": edges}
@@ -290,6 +379,21 @@ def _arrange(ids, links, sizes, kind, soft=()) -> dict:
         if kind == "flow" and not links:
             return _place_layers([[u] for u in ids], sizes, vertical=False)
         return _grid(ids, sizes, cols)
+    if kind == "stack":
+        return _place_layers([[u] for u in ids], sizes, vertical=True)
+    if kind == "cycle":
+        n = len(ids)
+        if n <= 2:
+            return _place_layers([ids], sizes, vertical=True)
+        span = sum(max(sizes[u]) for u in ids) + GAP_CROSS * n
+        R = max(170.0, span / (2 * math.pi))
+        pos = {}
+        for i, u in enumerate(ids):
+            a = -math.pi / 2 + 2 * math.pi * i / n
+            w, h = sizes[u]
+            pos[u] = (R * 1.3 * math.cos(a) - w / 2, R * 0.9 * math.sin(a) - h / 2)
+        _push_apart(pos, sizes)
+        return pos
     if kind == "hub":
         deg = {u: 0 for u in ids}
         for a, b in links:
@@ -384,9 +488,16 @@ def layout(scene: dict, measure=default_measure) -> Layout:
     if not nodes:
         return out
     node_size = {nid: measure(n) for nid, n in nodes.items()}
+    if kind == "stack":                       # equal-width layers, like a tech stack or the OSI model
+        top = [nid for nid in nodes if not nodes[nid].get("in")]
+        wmax = max((node_size[n][0] for n in top), default=0)
+        for nid in top:
+            node_size[nid] = (max(wmax, 420.0), node_size[nid][1])
     longest = max((len(str(e.get("label", "") or "")) for e in sc["edges"]), default=0)
     _GAP["main_h"] = max(GAP_MAIN, longest * 8.5 + 56)        # label sits on a horizontal edge
     _GAP["main_v"] = GAP_MAIN + (10 if longest else 0)
+    if kind == "stack" and not sc["edges"]:
+        _GAP["main_v"] = 22
     _GAP["cross"] = max(GAP_CROSS, min(longest, 16) * 7.5 + 30) if longest else GAP_CROSS
     unit_of = {nid: (n.get("in") or nid) for nid, n in nodes.items()}
 
@@ -458,12 +569,22 @@ def layout(scene: dict, measure=default_measure) -> Layout:
         p1 = _clip(ra, rb.cx, rb.cy)
         p2 = _clip(rb, ra.cx, ra.cy)
         dy_, dx_ = abs(rb.cy - ra.cy), abs(rb.cx - ra.cx)
-        vert = dy_ > dx_ if kind == "hub" else (vertical_main if (dy_ > ra.h / 2 if vertical_main else dx_ > ra.w / 2) else not vertical_main)
+        radial = kind in ("hub", "cycle")
+        vert = dy_ > dx_ if radial else (vertical_main if (dy_ > ra.h / 2 if vertical_main else dx_ > ra.w / 2) else not vertical_main)
         others = [r for nid, r in out.nodes.items() if nid not in (e["from"], e["to"])]
-        via = _detour(p1, p2, others, vert, out.width, out.height) if kind != "hub" else None
+        via = _detour(p1, p2, others, vert, out.width, out.height) if not radial else None
         loop = False
+        if kind == "cycle":                   # bow each arrow outward, so the loop reads as a circle
+            cx, cy = out.width / 2, out.height / 2
+            mx, my = (p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2
+            d = math.hypot(mx - cx, my - cy) or 1.0
+            bow = 0.22 * math.hypot(rb.cx - ra.cx, rb.cy - ra.cy)
+            via = (mx + (mx - cx) / d * bow, my + (my - cy) / d * bow)
         backward = (rb.cy < ra.cy - 1) if vert else (rb.cx < ra.cx - 1)
-        if via and not backward:
+        if kind == "cycle":
+            p1 = _clip(ra, via[0], via[1])
+            p2 = _clip(rb, via[0], via[1])
+        elif via and not backward:
             p1 = _clip(ra, via[0], via[1]) if not vert else _clip(ra, ra.cx, rb.cy)
             p2 = _clip(rb, via[0], via[1]) if not vert else _clip(rb, rb.cx, ra.cy)
         elif via:
@@ -485,7 +606,8 @@ def layout(scene: dict, measure=default_measure) -> Layout:
                 via = ((ra.cx + rb.cx) / 2, out_y)
             loop = True
         out.edges.append(EdgeGeom(e["id"], e["from"], e["to"], str(e.get("label", "") or ""), p1, p2, vert,
-                                  str(e.get("style", "solid")), str(e.get("dir", "")) == "both", via, loop))
+                                  str(e.get("style", "solid")), str(e.get("dir", "")) == "both", via, loop,
+                                  kind == "cycle"))
     _fit_loops(out)
     out.info.update({e["id"]: e for e in sc["edges"]})
     out.info["__title__"] = sc["title"]

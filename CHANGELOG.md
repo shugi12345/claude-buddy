@@ -2,6 +2,18 @@
 
 ## 1.1.0 - 2026-12-18
 
+- **Richer sketches:** tables, numbered/bulleted lists, bar charts and code snippets; box shapes
+  (rounded, circle, diamond, database, cloud, document); new "cycle" and "stack" layouts. Rows, items
+  and bars appear one by one and the one being talked about is highlighted. Hebrew tables read right to left.
+- **Zoom that keeps text readable:** big diagrams zoom in on what's being explained and glide along
+  (with a small overview map); scroll to zoom, drag to look around, double-click, − + ⊡ buttons,
+  "Follow along" to hand control back.
+- **Faster replies:** Buddy starts speaking from the first slice of audio instead of waiting for the
+  whole sentence (~0.4 s sooner), and warms up the voice connection at start-up and when you press the
+  talk key (the first answer after a pause starts ~2.5 s sooner). Each answer's timings are logged.
+- **Smoother:** shaking the mouse (and anything else that clears) fades the drawings, sketch tab,
+  captions, bars and cursor out instead of cutting them.
+
 - **Linux (Debian/Ubuntu):** new `install.sh` installer (per-user; sudo only for system packages and the
   optional "full control" permissions) with an app-menu entry, uninstaller and optional autostart.
   See the README's Linux section for what works on X11 and on Wayland.

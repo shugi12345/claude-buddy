@@ -20,7 +20,7 @@ from PySide6.QtGui import QAction, QCursor, QGuiApplication, QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from . import __version__, capture, refine, screen, snap, winutil
+from . import __version__, capture, fade, refine, screen, snap, winutil
 from .plat import IS_WIN, popen_flags
 from .audio_devices import DeviceWatcher
 from .audio_in import Recorder
@@ -340,6 +340,7 @@ class App(QObject):
     def _on_stt_ready(self, ok: bool):
         if ok:
             log.info("speech recognition ready (%s)", self.stt.device)
+            self.speech.warm()
         else:
             self._error("Voice recognition couldn't start: " + self.stt.error[:200] +
                         " You can still type in the chat window.")
@@ -402,6 +403,7 @@ class App(QObject):
         if act == "press":
             winutil.probe_cursor()
             self._barge_in()
+            self.speech.warm()
             if not self.stt.ready.is_set():
                 self.buddy.caption("Still getting my ears ready (first start downloads the speech model)…", 4)
             if not self.recorder.start(self.s.mic_name):
@@ -413,6 +415,7 @@ class App(QObject):
         elif act == "release":
             if not self.listening:
                 return
+            self._t = {"release": time.monotonic()}
             self.listening = False
             self.level_timer.stop()
             self.buddy.set_state("transcribing")
@@ -447,6 +450,8 @@ class App(QObject):
 
     def _on_transcribed(self, text: str, lang: str):
         log.info("heard (%s): %s", lang, text)
+        if getattr(self, "_t", None):
+            self._t["heard"] = time.monotonic()
         if not text:
             self.buddy.set_state("idle")
             self.buddy.caption("I didn't catch that - hold the keys while you talk.", 3)
@@ -577,7 +582,7 @@ class App(QObject):
             self.glows.hide()
         elif st == "idle":
             self.glows.hide()
-            QTimer.singleShot(1500, lambda: None if self.hands.active else self.drivebar.hide())
+            QTimer.singleShot(1500, lambda: None if self.hands.active else fade.fade_out(self.drivebar))
             self.tray.setIcon(self.icon)
             self.buddy.release()
             if self.buddy.state not in ("listening", "transcribing", "speaking"):
@@ -700,7 +705,7 @@ class App(QObject):
         self.overlay.clear()
         self.canvas.close_canvas()
         self.buddy.release()
-        self.buddy.hide_caption()
+        self.buddy.fade_caption()
 
     # ================================================================ asking Claude
     def _capture_screens(self) -> tuple[list[dict], dict[int, capture.Shot]]:
@@ -775,6 +780,9 @@ class App(QObject):
             self._on_failed("error", str(e))
 
     def _on_delta(self, chunk: str):
+        t = getattr(self, "_t", None)
+        if t is not None and "first_text" not in t:
+            t["first_text"] = time.monotonic()
         self._dispatch(self.parser.feed(chunk))
 
     def _dispatch(self, events):
@@ -856,7 +864,20 @@ class App(QObject):
         self.buddy.caption(msg, 6)
 
     # ================================================================ timeline callbacks
+    def _reaim(self, nid: str):
+        if not self.canvas.is_open or self.canvas.focus_id != str(nid).partition(".")[0]:
+            return
+        p = self.canvas.node_center(nid)
+        if p is not None and self.buddy.pinned:
+            self.buddy.fly(p, pin=True, fast=True)
+
     def _on_speaking(self, text: str):
+        t = getattr(self, "_t", None)
+        if t and "release" in t and "voice" not in t:
+            t["voice"] = time.monotonic()
+            r = t["release"]
+            log.info("timing: heard %.2fs, first words from Claude %.2fs, voice starts %.2fs after you let go",
+                     t.get("heard", r) - r, t.get("first_text", r) - r, t["voice"] - r)
         if self.buddy.state != "listening":
             self.buddy.set_state("speaking")
         if self.canvas.is_open:
@@ -902,6 +923,9 @@ class App(QObject):
                     p = self.canvas.node_center(ids[0])
                     if p is not None:
                         self.buddy.fly(p, pin=True)
+                    # the whiteboard may still be gliding to it: re-aim once it has settled
+                    for ms in (450, 1000):
+                        QTimer.singleShot(ms, lambda nid=ids[0]: self._reaim(nid))
             elif n == "unfocus":
                 self.canvas.unfocus()
             elif n == "note":
@@ -1192,7 +1216,7 @@ class App(QObject):
             self.session.interrupt()            # nothing more to explain after @done
         self.stepbar.show_step(0, "✓ Done" + (f" - {summary}" if summary else ""),
                                QGuiApplication.screenAt(QCursor.pos()))
-        QTimer.singleShot(5000, lambda: None if self.guide.active else self.stepbar.hide())
+        QTimer.singleShot(5000, lambda: None if self.guide.active else fade.fade_out(self.stepbar))
         self.panel.add_note("✓ Done" + (f" - {summary}" if summary else ""))
         self._guide_end(quiet=True, keep_bar=True)
 
@@ -1211,7 +1235,7 @@ class App(QObject):
         self.buddy.release()
         self.buddy.hide_now()
         if not keep_bar:
-            self.stepbar.hide()
+            fade.fade_out(self.stepbar)
         if say:
             self.speech.say(say)
 

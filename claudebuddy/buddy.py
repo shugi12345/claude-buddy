@@ -9,7 +9,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QFont, QFontMetricsF, QGuiApplication, QPainter, QPen, QPolygonF, QTextOption
 from PySide6.QtWidgets import QWidget
 
-from . import winutil, zorder
+from . import fade, winutil, zorder
 
 ACCENT = QColor(217, 119, 87)
 SIZE = 64
@@ -173,7 +173,7 @@ class Buddy:
         if self.needed():
             if not self.win.isVisible():
                 self.pos = QPointF(QCursor.pos()) + OFFSET
-                self.win.show()
+            self._show_win()
             zorder.request()
 
     def fly(self, target: QPointF, pin: bool = False, hold: float = 2.5, fast: bool = False):
@@ -184,8 +184,7 @@ class Buddy:
         self.fly_dur = min(0.22, 0.08 + d / 9000) if fast else min(0.95, 0.35 + d / 2600)
         self.pinned = pin
         self.hold_until = 0 if pin else time.monotonic() + self.fly_dur + hold
-        if not self.win.isVisible():
-            self.win.show()
+        self._show_win()
         zorder.request()
 
     def wobble(self):
@@ -198,7 +197,7 @@ class Buddy:
         self._return_t0 = 0.0
         self.set_state("idle")
         if not self.s.buddy_always and not self.keep_visible() and self.win.isVisible():
-            self.win.hide()
+            fade.fade_out(self.win)
 
     def release(self):
         self.pinned = False
@@ -222,6 +221,17 @@ class Buddy:
         self.cap.hide()
         self.cap.text = ""
 
+    def fade_caption(self):
+        """Let the caption fade away (instead of vanishing)."""
+        if self.cap.isVisible():
+            self.cap_until = 0.0
+
+    def _show_win(self):
+        if fade.fading(self.win):
+            fade.cancel(self.win)
+        if not self.win.isVisible():
+            fade.fade_in(self.win, 140)
+
     def raise_all(self):
         zorder.request()
 
@@ -230,7 +240,7 @@ class Buddy:
         self.release()
         self.fly_to = None
         self._return_t0 = 0.0
-        self.hide_caption()
+        self.fade_caption()
 
     # ------------------------------------------------------------ animation
     def _tick(self):
@@ -258,16 +268,15 @@ class Buddy:
                 self.pos = self.pos * (1 - k) + mouse * k
         visible = self.needed()
         if visible:
-            if not self.win.isVisible():
-                self.win.show()
+            self._show_win()
             wx = 0.0
             w0 = getattr(self, "wobble_t0", 0)
             if w0 and now - w0 < 0.45:
                 wx = math.sin((now - w0) * 60) * 9 * (1 - (now - w0) / 0.45)
             self.win.move(int(self.pos.x() - 8 + wx), int(self.pos.y() - 6))
             self.win.update()
-        elif self.win.isVisible():
-            self.win.hide()
+        elif self.win.isVisible() and not fade.fading(self.win):
+            fade.fade_out(self.win)
         if self.cap.isVisible():
             if now > self.cap_until:
                 self.cap.opacity -= dt / 0.25

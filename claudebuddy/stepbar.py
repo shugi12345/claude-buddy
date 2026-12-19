@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
 
-from . import winutil, zorder
+from . import fade, winutil, zorder
 from .plat import phys_scale
 
 CSS = """
@@ -75,7 +75,9 @@ class StepBar(QWidget):
         g = scr.availableGeometry()
         self.adjustSize()
         self.move(g.x() + (g.width() - self.width()) // 2, g.y() + 14)
-        self.show()
+        fade.cancel(self)
+        if not self.isVisible():
+            fade.fade_in(self)
         zorder.request()
         if not self._native:
             winutil.exclude_from_capture(int(self.winId()))

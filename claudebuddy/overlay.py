@@ -18,6 +18,8 @@ from .plat import IS_MAC, phys_scale
 
 log = logging.getLogger(__name__)
 
+GHOST_S = 0.3          # how long cleared drawings take to fade away
+
 ACCENT = QColor(217, 119, 87)       # Claude orange
 ACCENT2 = QColor(255, 196, 120)
 INK = QColor(30, 27, 24)
@@ -88,6 +90,8 @@ class OverlayController:
         self._flight: list[tuple[float, QPointF, QPointF, float, str]] = []
         self.expires_at = 0.0
         self.fade_start = 0.0
+        self.ghost: list = []
+        self.ghost_t = 0.0
         self.timer = QTimer()
         self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.setInterval(16)
@@ -160,7 +164,7 @@ class OverlayController:
         st = winutil.window_state(self.anchor)
         if st is None:
             log.info("drawings' window closed: clearing")
-            self.clear()
+            self.clear(fade=False)
             return None
         rect, minimized = st
         if self.anchor_rect:
@@ -180,6 +184,7 @@ class OverlayController:
 
     def show_items(self, items: list[Item], seconds: int, animate: bool, start_phys: tuple[float, float],
                    anchor: int | None = None):
+        self.ghost = []
         self.items = items
         now = time.monotonic()
         self._bind(items, anchor)
@@ -206,8 +211,27 @@ class OverlayController:
         self._ensure_windows()
         self.timer.start()
 
-    def clear(self):
+    def drawn(self) -> list:
+        """What to paint: the current items, or the ones fading away after a clear."""
+        return self.items or self.ghost
+
+    def clear(self, fade: bool = True):
+        """Remove everything. With fade (the default) the drawings fade out over ~0.3 s; they stop counting
+        as shown straight away, and anything new that's shown cancels the fade."""
         had = bool(self.items)
+        if fade and not had and self.ghost:
+            return                          # already fading out
+        if fade and had and self.bound_vis > 0 and any(w.isVisible() for w in self.windows.values()):
+            self.ghost, self.ghost_t = self.items, time.monotonic()
+            self.items = []
+            self._flight = []
+            self.buddy = None
+            self.anchor = 0
+            self.timer.start()
+            if self.on_cleared:
+                self.on_cleared()
+            return
+        self.ghost = []
         self.items = []
         self.anchor = 0
         self.bound_vis = 1.0
@@ -227,6 +251,8 @@ class OverlayController:
 
     def opacity(self) -> float:
         a = self.bound_vis
+        if not self.items and self.ghost:
+            return a * max(0.0, 1 - (time.monotonic() - self.ghost_t) / GHOST_S)
         if self.fade_start:
             a *= max(0.0, 1 - (time.monotonic() - self.fade_start) / 0.6)
         return a
@@ -235,6 +261,13 @@ class OverlayController:
         now = time.monotonic()
         dt = min(0.1, now - self._last_tick) if self._last_tick else 0.016
         self._last_tick = now
+        if not self.items and self.ghost:
+            if now - self.ghost_t >= GHOST_S:
+                self.clear(fade=False)
+            else:
+                for w in self.windows.values():
+                    w.update()
+            return
         if self.anchor and now - self._last_check >= 0.1:
             self._last_check = now
             ok = self._check_bound()
@@ -266,7 +299,7 @@ class OverlayController:
         if self.expires_at and now >= self.expires_at and not self.fade_start:
             self.fade_start = now
         if self.fade_start and self.opacity() <= 0:
-            self.clear()
+            self.clear(fade=False)
             return
         for w in self.windows.values():
             w.update()
@@ -331,7 +364,8 @@ class OverlayWindow(QWidget):
         return QPointF((x + self.ctl.dx - self.phys[0]) / self.dpr, (y + self.ctl.dy - self.phys[1]) / self.dpr)
 
     def paintEvent(self, _ev):  # noqa: N802
-        if not self.ctl.items and not self.ctl.buddy:
+        items = self.ctl.drawn()
+        if not items and not self.ctl.buddy:
             return
         if self.ctl.opacity() <= 0.001:
             return
@@ -341,8 +375,8 @@ class OverlayWindow(QWidget):
         now = time.monotonic()
         pulse = (math.sin(now * 5) + 1) / 2
         self._placed: list[QRectF] = []          # labels drawn this frame (they mustn't overlap)
-        self._shapes = [(id(it), self._shape_rect(it)) for it in self.ctl.items if now >= it.appear_at]
-        for it in self.ctl.items:
+        self._shapes = [(id(it), self._shape_rect(it)) for it in items if now >= it.appear_at]
+        for it in items:
             if now < it.appear_at:
                 continue
             age = min(1.0, (now - it.appear_at) / 0.25)
@@ -438,7 +472,7 @@ class OverlayWindow(QWidget):
 
     def _label(self, qp, at: QPointF, it: Item, avoid: QRectF | None, anchor_tail=False):
         text = it.label.strip()
-        steps = sum(1 for i in self.ctl.items if i.step) > 1
+        steps = sum(1 for i in self.ctl.drawn() if i.step) > 1
         if not text and not steps:
             return
         if steps:

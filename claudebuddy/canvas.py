@@ -12,49 +12,18 @@ import math
 import time
 
 from PySide6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication, QLinearGradient, QPainter, QPainterPath,
-                           QPen, QTextOption)
+from PySide6.QtGui import (QColor, QFontMetricsF, QGuiApplication, QLinearGradient, QPainter, QPainterPath,
+                           QPen)
 from PySide6.QtWidgets import QWidget
 
 from . import layout as L
+from . import rich
 from . import sketch as S
-from . import winutil, zorder
+from . import fade, winutil, zorder
 from .binding import WindowBinding
 
-# ------------------------------------------------------------------ look
-PAPER = QColor(252, 249, 243)
-PAPER2 = QColor(246, 241, 232)
-INK = QColor(40, 38, 35)
-INK_SOFT = QColor(98, 91, 84)
-ACCENT = QColor(232, 89, 12)            # marker used for the "this one" circle
-FILLS = {"primary": QColor(255, 216, 186), "info": QColor(203, 226, 255), "good": QColor(205, 240, 210),
-         "warn": QColor(255, 208, 204), "muted": QColor(234, 230, 223), "": QColor(255, 233, 189)}
-NOTE = QColor(255, 241, 150)
-CHROME = QColor(36, 33, 30)
-
-HAND = ["Ink Free", "Segoe Print", "Comic Neue", "Comic Sans MS", "Comic Relief"]
-
-
-def _font(size: float, bold=False, hand=True) -> QFont:
-    f = QFont()
-    f.setFamilies(HAND if hand else ["Segoe UI"])
-    f.setPixelSize(int(size))
-    if bold:
-        f.setWeight(QFont.Bold)
-    return f
-
-
-F_LABEL = _font(25, bold=True)
-F_SUB = _font(18)
-F_ICON = QFont()
-F_ICON.setFamilies(["Segoe UI Emoji", "Noto Color Emoji", "Apple Color Emoji"])
-F_ICON.setPixelSize(24)
-F_GROUP = _font(20, bold=True)
-F_EDGE = _font(17)
-F_NOTE = _font(18)
-F_TITLE = _font(25, bold=True)
-F_CAPTION = _font(17, hand=False)
-F_BTN = _font(17, hand=False)
+from .sketchstyle import (  # noqa: F401  (re-exported)
+    PAPER, PAPER2, INK, INK_SOFT, ACCENT, FILLS, NOTE, CHROME, F_LABEL, F_SUB, F_ICON, F_GROUP, F_EDGE, F_NOTE, F_TITLE, F_CAPTION, F_BTN, _rtl, _opt)
 
 SHADOW = 18          # transparent margin around the card for the shadow
 HEADER = 54
@@ -84,25 +53,15 @@ def limits(g) -> tuple[float, float]:
     return min(g.width() * 0.62, 1500), g.height() * 0.80
 
 
-def _rtl(t: str) -> bool:
-    letters = [c for c in t if c.isalpha()]
-    return bool(letters) and sum("\u0590" <= c <= "\u05ff" for c in letters) / len(letters) > 0.3
-
-
-def _opt(text: str, center=True) -> QTextOption:
-    o = QTextOption()
-    o.setWrapMode(QTextOption.WordWrap)
-    rtl = _rtl(text)
-    o.setTextDirection(Qt.RightToLeft if rtl else Qt.LeftToRight)
-    o.setAlignment(Qt.AlignHCenter if center else (Qt.AlignRight if rtl else Qt.AlignLeft))
-    return o
-
-
 WRAP_W = 240.0
 
 
 def measure(node: dict) -> tuple[float, float]:
-    """Real text measurement for the layout engine (canvas units)."""
+    """Real text measurement for the layout engine (canvas units): tables, lists, charts and shapes too."""
+    return rich.measure(node, _box_measure)
+
+
+def _box_measure(node: dict) -> tuple[float, float]:
     label, sub = str(node.get("label", "")), str(node.get("sub", "") or "")
     fl, fs = QFontMetricsF(F_LABEL), QFontMetricsF(F_SUB)
     lr = fl.boundingRect(QRectF(0, 0, WRAP_W, 1000), Qt.TextWordWrap, label)
@@ -133,7 +92,10 @@ def _qr(r: L.Rect) -> QRectF:
 def edge_path(e: L.EdgeGeom) -> QPainterPath:
     a, b = QPointF(*e.p1), QPointF(*e.p2)
     path = QPainterPath(a)
-    if e.via and e.loop:
+    if e.via and getattr(e, "arc", False):
+        v = QPointF(*e.via)
+        path.quadTo(QPointF(2 * v.x() - (a.x() + b.x()) / 2, 2 * v.y() - (a.y() + b.y()) / 2), b)
+    elif e.via and e.loop:
         v = QPointF(*e.via)
         if e.vertical:
             path.cubicTo(QPointF(v.x(), a.y()), QPointF(v.x(), b.y()), b)
@@ -165,7 +127,7 @@ class Sketch:
         for gid, r in lay.groups.items():
             self.shapes[gid] = {"strokes": S.rect(_qr(r), gid, rough=1.2, double=False)}
         for nid, r in lay.nodes.items():
-            self.shapes[nid] = {"strokes": S.rect(_qr(r), nid), "fill": S.fill_poly(_qr(r), nid)}
+            self.shapes[nid] = rich.build(lay.info[nid], _qr(r), nid)
         self.label_boxes: dict[str, QRectF] = {}
         node_rects = [_qr(r).adjusted(-6, -6, 6, 6) for r in lay.nodes.values()]
         for e in lay.edges:
@@ -193,7 +155,16 @@ class Sketch:
                     m = path.pointAtPercent(0.5)
                     box = QRectF(m.x() - w / 2, m.y() - h / 2, w, h)
                 self.label_boxes[e.id] = box
-        self.full_ids = {id(v) for sh in self.shapes.values() for k, v in sh.items() if k in ("strokes", "heads")}
+        ids = set()
+        for sh in self.shapes.values():
+            for k in ("strokes", "heads"):
+                if k in sh:
+                    ids.add(id(sh[k]))
+            for part in sh.get("parts", []):
+                ids.add(id(part["strokes"]))
+                if "hatch" in part:
+                    ids.add(id(part["hatch"]))
+        self.full_ids = ids
 
 
 class ExplainCanvas(QWidget):
@@ -211,7 +182,19 @@ class ExplainCanvas(QWidget):
         self.old: tuple | None = None          # (sketch, visible, t, scale, off) fading out
         self.visible: dict[str, float] = {}    # id -> time it appeared
         self.focus_id = ""
+        self.focus_part = 0                     # table row / list item / bar being talked about (1-based)
         self.focus_t = 0.0
+        # camera: zoomed in enough that the writing stays readable, following what's being explained
+        self.manual = False                     # the user zoomed/panned: stop following until "Follow along"
+        self._cam_s: float | None = None
+        self._cam_c = QPointF(0, 0)
+        self._tgt_s = 1.0
+        self._tgt_c = QPointF(0, 0)
+        self._cam_moving = False
+        self._pan = None
+        self._mini = None                       # (rect on screen, extent, scale) of the overview map
+        self._follow_r = QRectF()
+        self._note_cache: dict = {}
         self.notes: list[tuple[str, str, float]] = []
         self.caption = ""
         self.hint = ""
@@ -248,11 +231,14 @@ class ExplainCanvas(QWidget):
     def _tick(self):
         """Repaint only while something is moving (smooth, and idle when the picture is finished)."""
         now = time.monotonic()
-        if not self._follow_program(now):
+        if not self.is_open or not self._follow_program(now):
             return
+        dt = min(0.1, now - getattr(self, "_cam_tick", now)) or 0.016
+        self._cam_tick = now
+        moving = self._step_cam(dt)
         latest = max([self._last_change, self.scene_t, self.focus_t] + list(self.visible.values())
                      + [t for _n, _t, t in self.notes]) if self.lay else self._last_change
-        if now - latest < 1.6 or self.old or self._anim.state() == QPropertyAnimation.Running:
+        if moving or now - latest < 1.6 or self.old or self._anim.state() == QPropertyAnimation.Running:
             self.update()
 
     # ------------------------------------------------------------ open/close
@@ -263,6 +249,7 @@ class ExplainCanvas(QWidget):
         self.big = False
         self._paths = {}
         self._anim.stop()
+        fade.cancel(self)
         self.is_open = True
         self.binding.bind()
         self._bvis = self._bwant = 1.0
@@ -306,14 +293,21 @@ class ExplainCanvas(QWidget):
         self._fade.setEasingCurve(QEasingCurve.OutCubic)
         self._fade.start()
 
-    def close_canvas(self):
+    def close_canvas(self, animate: bool = True):
         if self.is_open:
             self.is_open = False
             self.binding.clear()
             self._anim.stop()
-            self.hide()
-            self.setWindowOpacity(1.0)
-            self.timer.stop()
+
+            def gone():
+                if not self.is_open:
+                    self.timer.stop()
+            if animate:
+                fade.fade_out(self, 220, then=gone)
+            else:
+                self.hide()
+                self.setWindowOpacity(1.0)
+                gone()
             self.closed.emit()
 
     def _card(self) -> QRectF:
@@ -370,8 +364,11 @@ class ExplainCanvas(QWidget):
             _mirror(self.lay)
         self.sk = Sketch(self.lay)
         self._paths = {}
-        self.visible, self.notes, self.focus_id = {}, [], ""
+        self._note_cache = {}
+        self.visible, self.notes, self.focus_id, self.focus_part = {}, [], "", 0
         self.scene_t = time.monotonic()
+        self.manual = False
+        self._cam_s = None                       # the camera jumps (not glides) to a new scene
         self._place(QRectF(0, 0, self.lay.width, self.lay.height))
 
     def _best_layout(self, scene: dict) -> L.Layout:
@@ -391,16 +388,41 @@ class ExplainCanvas(QWidget):
         return alt if score(alt) > score(lay) * 1.05 else lay
 
     def show_ids(self, ids: list[str]):
+        """Reveal things in order. A table/list/chart reveals its rows one by one; "id.3" reveals up to part 3."""
         if not self.lay:
             return
         now = time.monotonic()
-        for k, i in enumerate(ids):
+        t = now
+        for i in ids:
+            base, _, k = str(i).partition(".")
+            if k.isdigit() and base in self.lay.nodes:
+                t = self._reveal(base, int(k), t)
+                continue
             if i in self.lay.groups or i in self.lay.nodes or any(e.id == i for e in self.lay.edges):
                 if i in self.lay.nodes:
                     g = self.lay.info[i].get("in")
                     if g:
-                        self.visible.setdefault(g, now)
-                self.visible.setdefault(i, now + k * 0.18)
+                        self.visible.setdefault(g, t)
+                self.visible.setdefault(i, t)
+                n = L.parts(self.lay.info[i]) if i in self.lay.nodes else 0
+                if n:
+                    t = self._reveal(i, n, t)
+                else:
+                    t += 0.18
+        self._last_change = now
+
+    def _reveal(self, nid: str, k: int, t: float) -> float:
+        g = self.lay.info[nid].get("in")
+        if g:
+            self.visible.setdefault(g, t)
+        self.visible.setdefault(nid, t)
+        start = max(t, self.visible[nid] + 0.35)
+        for j in range(1, min(k, L.parts(self.lay.info[nid])) + 1):
+            key = f"{nid}.{j}"
+            if key not in self.visible:
+                self.visible[key] = start
+                start += 0.22
+        return start
 
     def show_all(self):
         if not self.lay:
@@ -409,15 +431,24 @@ class ExplainCanvas(QWidget):
         self.show_ids([i for i in ids if i not in self.visible])
 
     def focus(self, nid: str):
-        if self.lay and (nid in self.lay.nodes or nid in self.lay.groups):
+        if not self.lay:
+            return
+        base, _, k = str(nid).partition(".")
+        if k.isdigit() and base in self.lay.nodes and L.parts(self.lay.info[base]):
             self.show_ids([nid])
-            if nid != self.focus_id:
-                self.focus_id, self.focus_t = nid, time.monotonic()
+            if (base, int(k)) != (self.focus_id, self.focus_part):
+                self.focus_id, self.focus_part, self.focus_t = base, int(k), time.monotonic()
+            return
+        if nid in self.lay.nodes or nid in self.lay.groups:
+            self.show_ids([nid])
+            if nid != self.focus_id or self.focus_part:
+                self.focus_id, self.focus_part, self.focus_t = nid, 0, time.monotonic()
 
     def unfocus(self):
-        self.focus_id = ""
+        self.focus_id, self.focus_part = "", 0
 
     def note(self, near: str, text: str):
+        near = str(near).partition(".")[0]
         if self.lay and near in self.lay.nodes:
             self.notes.append((near, text, time.monotonic()))
 
@@ -430,13 +461,13 @@ class ExplainCanvas(QWidget):
             self._fit()
 
     def node_center(self, nid: str) -> QPointF | None:
-        """Global logical point near the node's lower-right, for the buddy cursor to point at."""
+        """Global logical point near the node's lower-right (or the row/bar), for the buddy cursor."""
         if not self.lay:
             return None
-        r = self.lay.nodes.get(nid) or self.lay.groups.get(nid)
-        if not r:
+        rc = self._rect_of(nid)
+        if rc is None:
             return None
-        p = self._map(QPointF(r.x + r.w * 0.82, r.y + r.h * 0.72))
+        p = self._map(QPointF(rc.left() + rc.width() * 0.82, rc.top() + rc.height() * 0.72))
         return QPointF(self.geometry().topLeft()) + p
 
     # ------------------------------------------------------------ geometry
@@ -445,13 +476,163 @@ class ExplainCanvas(QWidget):
         return QRectF(c.left() + PAD, c.top() + HEADER + PAD * 0.6, c.width() - 2 * PAD,
                       c.height() - HEADER - PAD * 1.4 - self._caption_h())
 
+    READ_MIN = 0.74      # below this zoom the hand-writing gets hard to read: follow along instead
+    READ_GOOD = 0.95
+
+    def _rect_of(self, key: str) -> QRectF | None:
+        """Diagram-space rectangle of a node, group, edge or part ("table.3")."""
+        lay = self.lay
+        if not lay:
+            return None
+        base, _, k = str(key).partition(".")
+        if k.isdigit() and base in lay.nodes and self.sk:
+            parts = self.sk.shapes[base].get("parts", [])
+            if 0 < int(k) <= len(parts):
+                return QRectF(parts[int(k) - 1]["rect"])
+        r = lay.nodes.get(key) or lay.groups.get(key)
+        if r is not None:
+            return _qr(r)
+        for e in lay.edges:
+            if e.id == key:
+                return _qr(lay.nodes[e.src]).united(_qr(lay.nodes[e.dst]))
+        return None
+
+    def _extent(self) -> QRectF:
+        ext = QRectF(0, 0, max(1.0, self.lay.width), max(1.0, self.lay.height))
+        for b in self._note_rects():
+            ext = ext.united(b)
+        return ext
+
+    def _fit_scale(self, ext: QRectF | None = None) -> float:
+        b = self._body()
+        e = ext or self._extent()
+        return max(0.2, min(1.6, b.width() / max(1.0, e.width()), b.height() / max(1.0, e.height())))
+
+    def _interest(self) -> QRectF:
+        """What the camera should keep in view: the thing in focus and whatever just appeared."""
+        now = time.monotonic()
+        if self.focus_id:                   # the thing being talked about wins
+            r = self._rect_of(f"{self.focus_id}.{self.focus_part}" if self.focus_part else self.focus_id)
+            if r is not None:
+                return r.adjusted(-40, -40, 40, 40)
+        # otherwise the newest things, as many of them as fit on screen at a readable size
+        b = self._body()
+        maxw, maxh = b.width() / self.READ_MIN - 60, b.height() / self.READ_MIN - 60
+        order = sorted(((t, k) for k, t in self.visible.items() if t <= now + 0.8), reverse=True)
+        out = None
+        for t, k in order:
+            r = self._rect_of(k)
+            if r is None:
+                continue
+            if out is None:
+                out = r
+                continue
+            if now - t > 2.5:
+                break
+            u = out.united(r)
+            if u.width() > maxw or u.height() > maxh:
+                break
+            out = u
+        if out is None and self.lay.nodes:
+            out = _qr(next(iter(self.lay.nodes.values())))
+        return out.adjusted(-24, -24, 24, 24)
+
+    def _clamp_center(self, c: QPointF, s: float, ext: QRectF) -> QPointF:
+        b = self._body()
+        hw, hh, m = b.width() / 2 / s, b.height() / 2 / s, 24 / s
+        x = ext.center().x() if ext.width() <= 2 * hw else min(max(c.x(), ext.left() + hw - m), ext.right() - hw + m)
+        y = ext.center().y() if ext.height() <= 2 * hh else min(max(c.y(), ext.top() + hh - m), ext.bottom() - hh + m)
+        return QPointF(x, y)
+
+    def _auto_target(self) -> tuple[float, QPointF]:
+        ext = self._extent()
+        fit = self._fit_scale(ext)
+        if fit >= self.READ_MIN:
+            return fit, ext.center()              # everything fits and is readable: show it all
+        b = self._body()
+        roi = self._interest()
+        s = min(self.READ_GOOD, b.width() / max(1.0, roi.width()), b.height() / max(1.0, roi.height()))
+        s = min(1.6, max(fit, self.READ_MIN, s))
+        return s, self._clamp_center(roi.center(), s, ext)
+
     def _fit(self):
         if not self.lay or self.lay.width <= 0:
             return
+        if self.manual:
+            ext = self._extent()
+            lo = min(self._fit_scale(ext) * 0.9, self.READ_MIN)
+            self._tgt_s = min(2.4, max(lo, self._tgt_s))
+            self._tgt_c = self._clamp_center(self._tgt_c, self._tgt_s, ext)
+        else:
+            self._tgt_s, self._tgt_c = self._auto_target()
+        if self._cam_s is None:
+            self._cam_s, self._cam_c = self._tgt_s, QPointF(self._tgt_c)
+        self._apply_cam()
+
+    def _apply_cam(self):
         b = self._body()
-        self.scale = max(0.3, min(1.6, b.width() / self.lay.width, b.height() / self.lay.height))
-        dw, dh = self.lay.width * self.scale, self.lay.height * self.scale
-        self.off = QPointF(b.left() + (b.width() - dw) / 2, b.top() + (b.height() - dh) / 2)
+        s = self._cam_s or 1.0
+        self.scale = s
+        self.off = QPointF(b.center().x() - self._cam_c.x() * s, b.center().y() - self._cam_c.y() * s)
+
+    def _step_cam(self, dt: float) -> bool:
+        """Glide the camera toward its target. True while it's still moving."""
+        if not self.lay or self._cam_s is None:
+            return False
+        if not self.manual and self._pan is None:
+            self._tgt_s, self._tgt_c = self._auto_target()
+        k = 1 - math.exp(-dt / (0.14 if self.manual else 0.34))
+        ls, lt = math.log(self._cam_s), math.log(self._tgt_s)
+        ds = lt - ls
+        dc = self._tgt_c - self._cam_c
+        if abs(ds) < 0.002 and abs(dc.x()) < 0.5 and abs(dc.y()) < 0.5:
+            if self._cam_moving:
+                self._cam_s, self._cam_c = self._tgt_s, QPointF(self._tgt_c)
+                self._apply_cam()
+                self._cam_moving = False
+                return True
+            return False
+        self._cam_s = math.exp(ls + ds * k)
+        self._cam_c = self._cam_c + dc * k
+        self._apply_cam()
+        self._cam_moving = True
+        return True
+
+    def zoom_at(self, pt: QPointF, factor: float):
+        """Zoom around a point on the tab (mouse wheel, +/- buttons). Stops following along."""
+        if not self.lay or self._cam_s is None:
+            return
+        ext = self._extent()
+        lo = min(self._fit_scale(ext) * 0.9, self.READ_MIN)
+        s0 = self._cam_s
+        s1 = min(2.4, max(lo, s0 * factor))
+        d = (pt - self.off) / s0
+        off1 = pt - d * s1
+        b = self._body()
+        c = QPointF((b.center().x() - off1.x()) / s1, (b.center().y() - off1.y()) / s1)
+        self.manual = True
+        self._tgt_s, self._tgt_c = s1, self._clamp_center(c, s1, ext)
+        self._cam_s, self._cam_c = self._tgt_s, QPointF(self._tgt_c)
+        self._apply_cam()
+        self.update()
+
+    def show_whole(self):
+        if not self.lay:
+            return
+        ext = self._extent()
+        self.manual = True
+        self._tgt_s, self._tgt_c = self._fit_scale(ext), ext.center()
+        self.update()
+
+    def follow(self):
+        self.manual = False
+        self.update()
+
+    def wheelEvent(self, e):  # noqa: N802
+        d = e.angleDelta().y() or e.pixelDelta().y()
+        if d and self.lay:
+            self.zoom_at(e.position(), 1.0017 ** d)
+        e.accept()
 
     def _map(self, p: QPointF, scale=None, off=None) -> QPointF:
         s = self.scale if scale is None else scale
@@ -478,15 +659,52 @@ class ExplainCanvas(QWidget):
                     self.replay.emit()
                 elif name == "big":
                     self.toggle_big()
+                elif name == "zin":
+                    self.zoom_at(self._body().center(), 1.25)
+                elif name == "zout":
+                    self.zoom_at(self._body().center(), 1 / 1.25)
+                elif name == "whole":
+                    self.show_whole()
                 return
+        if self.manual and self._follow_r.contains(p):
+            self.follow()
+            return
+        if self._mini and self._mini[0].contains(p):
+            self._mini_jump(p)
+            self._pan = ("mini",)
+            return
         self._anim.stop()
         if self._corner(p):
             self._resize = (e.globalPosition(), self.geometry())
         elif p.y() < SHADOW + HEADER:
             self._drag = e.globalPosition() - QPointF(self.geometry().topLeft())
+        elif self.lay and self._body().contains(p) and self._cam_s:
+            self._pan = (p, QPointF(self._cam_c))
+            self.setCursor(Qt.ClosedHandCursor)
+
+    def _mini_jump(self, p: QPointF):
+        rect, ext, k = self._mini
+        c = QPointF(ext.left() + (p.x() - rect.left()) / k, ext.top() + (p.y() - rect.top()) / k)
+        self.manual = True
+        self._tgt_c = self._clamp_center(c, self._tgt_s, ext)
+        self.update()
 
     def mouseMoveEvent(self, e):  # noqa: N802
         p = e.position()
+        if self._pan is not None:
+            if self._pan[0] == "mini":
+                self._mini_jump(p)
+            else:
+                start, c0 = self._pan
+                c = c0 - (p - start) / (self._cam_s or 1.0)
+                if (p - start).manhattanLength() > 3:
+                    self.manual = True
+                    self._tgt_c = self._clamp_center(c, self._cam_s, self._extent())
+                    self._tgt_s = self._cam_s
+                    self._cam_c = QPointF(self._tgt_c)
+                    self._apply_cam()
+                    self.update()
+            return
         if self._drag is not None:
             self.move((e.globalPosition() - self._drag).toPoint())
             return
@@ -502,6 +720,10 @@ class ExplainCanvas(QWidget):
             self.setCursor(Qt.PointingHandCursor)
         elif p.y() < SHADOW + HEADER:
             self.setCursor(Qt.OpenHandCursor)
+        elif (self.manual and self._follow_r.contains(p)) or (self._mini and self._mini[0].contains(p)):
+            self.setCursor(Qt.PointingHandCursor)
+        elif self.lay and self._body().contains(p):
+            self.setCursor(Qt.OpenHandCursor)          # drag to look around, wheel to zoom
         else:
             self.setCursor(Qt.ArrowCursor)
         if hov != self.hover:
@@ -509,14 +731,23 @@ class ExplainCanvas(QWidget):
             self.update()
 
     def mouseReleaseEvent(self, e):  # noqa: N802
+        if self._pan is not None:
+            self._pan = None
+            self.setCursor(Qt.OpenHandCursor)
         if self._drag is not None or self._resize is not None:
             if not self.big:
                 self.user_geom = self.geometry()
         self._drag = self._resize = None
 
     def mouseDoubleClickEvent(self, e):  # noqa: N802
-        if e.position().y() < SHADOW + HEADER:
+        p = e.position()
+        if p.y() < SHADOW + HEADER:
             self.toggle_big()
+        elif self.lay and self._body().contains(p) and self._cam_s:
+            if self._cam_s > self._fit_scale() * 1.05:
+                self.show_whole()                       # zoomed in -> see everything
+            else:
+                self.zoom_at(p, 1.0 / self._cam_s)      # whole picture -> zoom to full size here
 
     # ------------------------------------------------------------ painting
     def paintEvent(self, _):  # noqa: N802
@@ -557,9 +788,58 @@ class ExplainCanvas(QWidget):
             self._draw_sketch(qp, self.sk, self.visible, now, self.scale, self.off, self.focus_id)
             qp.restore()
             self._draw_notes(qp, now)
+            self._draw_nav(qp)
         qp.restore()
         self._draw_chrome(qp, card)
         qp.end()
+
+    def _draw_nav(self, qp):
+        """When zoomed in: a small map of the whole drawing (click/drag it to look around), and a
+        "Follow along" button after you've zoomed or panned yourself."""
+        self._mini = None
+        self._follow_r = QRectF()
+        if not self.lay or self._cam_s is None:
+            return
+        b = self._body()
+        ext = self._extent()
+        s = self._cam_s
+        if ext.width() * s > b.width() + 6 or ext.height() * s > b.height() + 6:
+            k = min(190 / ext.width(), 120 / ext.height())
+            mw, mh = ext.width() * k, ext.height() * k
+            rect = QRectF(b.right() - mw - 6, b.bottom() - mh - 6, mw, mh)
+            qp.save()
+            qp.setPen(QPen(QColor(0, 0, 0, 40), 1))
+            qp.setBrush(QColor(255, 253, 248, 235))
+            qp.drawRoundedRect(rect.adjusted(-6, -6, 6, 6), 8, 8)
+            for key, r in list(self.lay.groups.items()) + list(self.lay.nodes.items()):
+                shown = key in self.visible
+                qp.setPen(Qt.NoPen)
+                qp.setBrush(QColor(90, 80, 70, 110 if shown else 35) if key in self.lay.nodes
+                            else QColor(90, 80, 70, 18))
+                qp.drawRect(QRectF(rect.left() + (r.x - ext.left()) * k, rect.top() + (r.y - ext.top()) * k,
+                                   max(2.0, r.w * k), max(2.0, r.h * k)))
+            vx0 = (b.left() - self.off.x()) / s
+            vy0 = (b.top() - self.off.y()) / s
+            view = QRectF(rect.left() + (vx0 - ext.left()) * k, rect.top() + (vy0 - ext.top()) * k,
+                          b.width() / s * k, b.height() / s * k).intersected(rect.adjusted(-2, -2, 2, 2))
+            qp.setPen(QPen(ACCENT, 2))
+            qp.setBrush(QColor(232, 89, 12, 22))
+            qp.drawRoundedRect(view, 3, 3)
+            qp.restore()
+            self._mini = (rect, ext, k)
+        if self.manual:
+            qp.save()
+            text = "▶  Follow along"
+            fm = QFontMetricsF(F_BTN)
+            r = QRectF(b.left() + 4, b.bottom() - 40, fm.horizontalAdvance(text) + 28, 34)
+            qp.setPen(Qt.NoPen)
+            qp.setBrush(QColor(36, 33, 30, 225))
+            qp.drawRoundedRect(r, 17, 17)
+            qp.setFont(F_BTN)
+            qp.setPen(QColor(248, 243, 238))
+            qp.drawText(r, Qt.AlignCenter, text)
+            qp.restore()
+            self._follow_r = r
 
     def _draw_dots(self, qp, card):
         qp.setPen(QPen(QColor(0, 0, 0, 16), 1.8, Qt.SolidLine, Qt.RoundCap))
@@ -655,6 +935,11 @@ class ExplainCanvas(QWidget):
                 qp.scale(pop, pop)
                 qp.translate(-c)
             sh = sk.shapes[nid]
+            if info.get("type", "box") != "box":
+                rich.draw(qp, self, info, _qr(r), sh, p, lambda k, _n=nid: prog(f"{_n}.{k}", 0.45), now,
+                          self.focus_part if focus == nid else 0, self.focus_t)
+                qp.restore()
+                continue
             fill = QColor(FILLS.get(str(info.get("style", "")).lower(), FILLS[""]))
             a = min(1.0, p * 1.5)
             qp.setPen(Qt.NoPen)
@@ -683,7 +968,7 @@ class ExplainCanvas(QWidget):
             qp.drawText(box, Qt.AlignCenter, e.label)
             qp.restore()
         # the "this one" marker circle
-        if focus:
+        if focus and not (self.focus_part and focus in lay.nodes):
             r = lay.nodes.get(focus) or lay.groups.get(focus)
             if r is not None:
                 p = ease_pen((now - self.focus_t) / 0.5)
@@ -694,7 +979,7 @@ class ExplainCanvas(QWidget):
         qp.restore()
 
     def _node_text(self, qp, info, r: L.Rect):
-        inner = QRectF(r.x, r.y, r.w, r.h).adjusted(24, 16, -24, -16)
+        inner = rich.text_rect(info, QRectF(r.x, r.y, r.w, r.h))
         label, sub, icon = str(info.get("label", "")), str(info.get("sub", "") or ""), str(info.get("icon", "") or "")
         fl, fs = QFontMetricsF(F_LABEL), QFontMetricsF(F_SUB)
         lr = fl.boundingRect(QRectF(0, 0, WRAP_W, 1000), Qt.TextWordWrap, label)
@@ -715,23 +1000,15 @@ class ExplainCanvas(QWidget):
             qp.drawText(QRectF(inner.left() - 6, y + lr.height() + 2, inner.width() + 12, sh + 4), sub, _opt(sub))
 
     def _draw_notes(self, qp, now):
-        if not self.lay:
+        if not self.lay or not self.notes:
             return
-        body = self._body()
-        placed: list[QRectF] = []
-        for k, (near, text, t0) in enumerate(self.notes):
-            r = self.lay.nodes.get(near)
-            if not r:
-                continue
+        qp.save()
+        qp.translate(self.off)
+        qp.scale(self.scale, self.scale)
+        for k, ((near, text, t0), box) in enumerate(zip(self.notes, self._note_rects())):
             a = min(1.0, (now - t0) / 0.3)
             qp.save()
-            qp.setOpacity(a)
-            qp.setFont(F_NOTE)
-            fm = QFontMetricsF(F_NOTE)
-            br = fm.boundingRect(QRectF(0, 0, 210, 400), Qt.TextWordWrap, text)
-            w, h = br.width() + 22, br.height() + 16
-            box = self._note_box(k, r, w, h, body, placed)
-            placed.append(box)
+            qp.setOpacity(qp.opacity() * a)
             c = box.center()
             qp.translate(c)
             qp.rotate(-2.5 if k % 2 == 0 else 2)
@@ -741,42 +1018,52 @@ class ExplainCanvas(QWidget):
             qp.drawRect(box.translated(2, 3))
             qp.setBrush(NOTE)
             qp.drawRect(box)
+            qp.setFont(F_NOTE)
             qp.setPen(INK)
             qp.drawText(box.adjusted(11, 8, -11, -8), text, _opt(text, center=False))
             qp.restore()
+        qp.restore()
+
+    def _note_rects(self) -> list[QRectF]:
+        """Where each sticky note goes (diagram space, worked out once per note)."""
+        if not self.lay or not self.sk:
+            return []
+        out: list[QRectF] = []
+        fm = QFontMetricsF(F_NOTE)
+        for k, (near, text, _t0) in enumerate(self.notes):
+            key = (id(self.sk), k, near, text)
+            box = self._note_cache.get(key)
+            if box is None:
+                r = self.lay.nodes.get(near)
+                if r is None:
+                    box = QRectF()
+                else:
+                    br = fm.boundingRect(QRectF(0, 0, 210, 400), Qt.TextWordWrap, text)
+                    box = self._note_box(r, br.width() + 22, br.height() + 16, out)
+                self._note_cache[key] = box
+            out.append(box)
+        return out
 
     def _obstacles(self) -> list[QRectF]:
-        """Everything a note shouldn't cover, in widget coordinates (boxes, groups' titles, arrows, labels)."""
-        key = (id(self.sk), round(self.scale, 3), round(self.off.x()), round(self.off.y()))
-        if getattr(self, "_obs_key", None) == key:
+        """Everything a note shouldn't cover, in diagram space (boxes, group titles, arrows, labels)."""
+        if getattr(self, "_obs_sk", None) is self.sk:
             return self._obs
         obs = []
         lay, sk = self.lay, self.sk
         for r in lay.nodes.values():
-            a, b = self._map(QPointF(r.x, r.y)), self._map(QPointF(r.x + r.w, r.y + r.h))
-            obs.append(QRectF(a, b).adjusted(-8, -8, 8, 8))
-        for r in lay.groups.values():                       # the group's title line
-            a = self._map(QPointF(r.x, r.y))
-            obs.append(QRectF(a.x(), a.y(), r.w * self.scale, 30 * self.scale))
-        if sk:
-            for e in lay.edges:
-                pts = sk.shapes[e.id]["strokes"][0]
-                for p in pts[::2]:
-                    q = self._map(p)
-                    obs.append(QRectF(q.x() - 6, q.y() - 6, 12, 12))
-            for box in sk.label_boxes.values():
-                a, b = self._map(box.topLeft()), self._map(box.bottomRight())
-                obs.append(QRectF(a, b))
-        self._obs_key, self._obs = key, obs
+            obs.append(_qr(r).adjusted(-8, -8, 8, 8))
+        for r in lay.groups.values():
+            obs.append(QRectF(r.x, r.y, r.w, 30))
+        for e in lay.edges:
+            for p in sk.shapes[e.id]["strokes"][0][::2]:
+                obs.append(QRectF(p.x() - 6, p.y() - 6, 12, 12))
+        obs += list(sk.label_boxes.values())
+        self._obs_sk, self._obs = sk, obs
         return obs
 
-    def _note_box(self, k: int, r, w: float, h: float, body: QRectF, placed: list[QRectF]) -> QRectF:
+    def _note_box(self, r, w: float, h: float, placed: list[QRectF]) -> QRectF:
         """Try spots around the box and keep the one that covers the least (boxes, arrows, other notes)."""
-        cache = getattr(self, "_note_cache", {})
-        ck = (k, id(self.sk), round(self.scale, 3), round(self.off.x()), round(self.off.y()), round(w), round(h))
-        if ck in cache:
-            return cache[ck]
-        tl, br_ = self._map(QPointF(r.x, r.y)), self._map(QPointF(r.x + r.w, r.y + r.h))
+        tl, br_ = QPointF(r.x, r.y), QPointF(r.x + r.w, r.y + r.h)
         cx = (tl.x() + br_.x()) / 2
         g = 12
         cands = [QRectF(br_.x() + g, tl.y() - 10, w, h),            # right
@@ -787,27 +1074,23 @@ class ExplainCanvas(QWidget):
                  QRectF(tl.x() - g - w, br_.y() - h + 10, w, h),    # left, lower
                  QRectF(br_.x() - w * 0.3, tl.y() - g - h, w, h),   # above right
                  QRectF(tl.x() - w * 0.7, br_.y() + g, w, h)]       # below left
-        area = body.adjusted(-PAD * 0.5, -4, PAD * 0.5, 4)
-        obs = self._obstacles() + placed
+        area = QRectF(-60, -50, self.lay.width + 120, self.lay.height + 100)
+        obs = self._obstacles() + [p for p in placed if not p.isNull()]
 
         def cost(c: QRectF) -> float:
-            out = c.width() * c.height() - c.intersected(area).width() * c.intersected(area).height()
+            inside = c.intersected(area)
+            out = c.width() * c.height() - inside.width() * inside.height()
             hit = sum(c.intersected(o).width() * c.intersected(o).height() for o in obs if c.intersects(o))
             return out * 4 + hit
-        best = min(enumerate(cands), key=lambda ic: (cost(ic[1]), ic[0]))[1]
-        if cost(best) > 0:                                        # nothing clean: keep it on the paper at least
-            best.moveLeft(max(area.left(), min(best.left(), area.right() - w)))
-            best.moveTop(max(area.top(), min(best.top(), area.bottom() - h)))
-        cache[ck] = best
-        self._note_cache = cache
-        return best
+        return QRectF(min(enumerate(cands), key=lambda ic: (cost(ic[1]), ic[0]))[1])
 
     def _draw_chrome(self, qp, card: QRectF):
         # top bar: title + buttons
         btn = 38
         x = card.right() - 12
         self.btns = {}
-        for name, glyph in (("close", "✕"), ("big", "⤢" if not self.big else "⤡"), ("replay", "↻")):
+        for name, glyph in (("close", "✕"), ("big", "⤢" if not self.big else "⤡"), ("replay", "↻"),
+                            ("whole", "⊡"), ("zin", "+"), ("zout", "−")):
             r = QRectF(x - btn, card.top() + (HEADER - btn) / 2 + 2, btn, btn)
             self.btns[name] = r
             if self.hover == name:

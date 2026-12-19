@@ -96,6 +96,15 @@ AppIndicator extension.
 - **Sketch tab:** drag it by its top bar, resize it from the corner, double-click the top bar (or ⤢) to
   make it big, ↻ to replay, ✕ or Esc to close. It never steals your keyboard, so you can keep working.
   Hold Ctrl+Win to ask a follow-up ("what does etcd do exactly?").
+  - **What it can draw:** boxes in different shapes (rounded, circle, diamond for decisions, database,
+    cloud, document), arrows with labels, groups, **tables** (comparisons), **numbered lists** (steps),
+    **bar charts** and **code snippets**, laid out as a flow, layers, a timeline, side-by-side, a hub,
+    a **cycle** or a **stack**. Tables, lists and charts appear one row at a time as Buddy talks, and the
+    row being discussed is highlighted.
+  - **Zoom:** big diagrams don't shrink until they're unreadable: the tab zooms in on whatever Buddy is
+    talking about and glides along, with a small map of the whole picture in the corner. Scroll to zoom,
+    drag to look around, double-click to switch between "whole picture" and "full size", or use
+    − + ⊡ in the top bar. After you zoom yourself, **▶ Follow along** hands the camera back to Buddy.
 - **Explanations stay with their program:** pointers, guide highlights and the sketch tab belong to the
   program you asked about. Switch to another program and they hide; come back and they return; move the
   window and they move with it; close it and they're gone.

@@ -3,7 +3,6 @@ Run: python tests/ui_check.py <out_dir>   (saves ui_chat.png, ui_sketch.png, ui_
 """
 import os
 import sys
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 os.environ["APPDATA"] = os.path.join(os.environ.get("TEMP", "."), "cb_ui_appdata")
@@ -69,9 +68,11 @@ def sketch():
 def sketch_check():
     c = a.canvas
     c.grab().save(os.path.join(out, "ui_sketch.png"))
-    boxes = [c._note_box(k, c.lay.nodes[n], 200, 44, c._body(), []) for k, (n, _t, _s) in enumerate(c.notes)]
-    nodes = [c._obstacles()[i] for i in range(len(c.lay.nodes))]
+    from PySide6.QtCore import QRectF
+    boxes = c._note_rects()
+    nodes = [QRectF(r.x, r.y, r.w, r.h) for r in c.lay.nodes.values()]
     hits = sum(1 for b in boxes for r in nodes if b.intersects(r))
+    hits += sum(1 for i, b in enumerate(boxes) for o in boxes[i + 1:] if b.intersects(o))
     check("sketch notes don't cover boxes", hits == 0, f"{hits} overlap(s)")
 
 
@@ -96,6 +97,8 @@ def pill():
 def shake():
     a.overlay.show_items([Item("point", 600, 400, label="Save"), Item("point", 640, 420, label="Save as")],
                          30, False, (0, 0))
+    a.overlay.anchor = 0                     # the test's drawings don't belong to any program
+    a.overlay.bound_vis = a.overlay._bound_target = 1.0
     a.buddy.caption("Here is the Save button", 10)
     a.guide.active = True
     a.stepbar.show_step(1, "Click Save", q.primaryScreen())
@@ -104,11 +107,22 @@ def shake():
 
 def do_shake():
     a._on_shake()
-    QTimer.singleShot(300, after_shake)
+    QTimer.singleShot(110, mid_shake)
+    QTimer.singleShot(450, after_shake)
+
+
+def mid_shake():
+    """Half-way through: things are fading, not gone in one frame."""
+    ov = [w for w in a.overlay.windows.values() if w.isVisible()]
+    fading = {"sketch tab": a.canvas.isVisible() and 0.0 < a.canvas.windowOpacity() < 1.0,
+              "drawings": bool(ov) and 0.0 < a.overlay.opacity() < 1.0,
+              "caption": a.buddy.cap.isVisible() and 0.0 < a.buddy.cap.opacity < 1.0}
+    check("shake fades things out smoothly", all(fading.values()),
+          str({k: v for k, v in fading.items() if not v}))
 
 
 def after_shake():
-    left = {"sketch tab": a.canvas.is_open, "drawings": a.overlay.active, "caption": a.buddy.cap.isVisible(),
+    left = {"sketch tab": a.canvas.is_open or a.canvas.isVisible(), "drawings": a.overlay.active, "caption": a.buddy.cap.isVisible(), "drawing windows": any(w.isVisible() for w in a.overlay.windows.values()),
             "guide": a.guide.active, "step bar": a.stepbar.isVisible()}
     check("shake clears everything", not any(left.values()), str({k: v for k, v in left.items() if v}))
     print(f"SUMMARY: {sum(results)} passed, {len(results) - sum(results)} failed", flush=True)

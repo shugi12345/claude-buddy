@@ -9,7 +9,7 @@ from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
 
-from . import winutil, zorder
+from . import fade, winutil, zorder
 from .plat import phys_scale
 from .plat import IS_WIN
 from .stepbar import CSS
@@ -107,7 +107,9 @@ class DriveBar(QWidget):
             self.resize(self._width, self.height())
         self._width = self.width()
         self.move(g.x() + (g.width() - self.width()) // 2, g.y() + g.height() - self.height() - 18)
-        self.show()
+        fade.cancel(self)
+        if not self.isVisible():
+            fade.fade_in(self)
         zorder.request()
         if not self._native:
             winutil.exclude_from_capture(int(self.winId()))

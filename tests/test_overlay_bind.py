@@ -110,5 +110,55 @@ class ZOrderTests(unittest.TestCase):
             w.close()
 
 
+
+class CanvasBindTests(unittest.TestCase):
+    """The sketch tab hides while another program is in front, returns with it, closes when it closes."""
+
+    def setUp(self):
+        from claudebuddy import binding
+        self.d = FakeDesktop()
+        w = binding.winutil
+        for name, fn in (("foreground_window", lambda: self.d.fg),
+                         ("window_at", lambda x, y: APP),
+                         ("window_pid", lambda h: PIDS.get(h, 0)),
+                         ("window_state", lambda h: (self.d.rects[h], h in self.d.minimized)
+                          if h in self.d.rects else None)):
+            p = mock.patch.object(w, name, fn, create=True)
+            p.start()
+            self.addCleanup(p.stop)
+        from claudebuddy.canvas import ExplainCanvas
+        self.c = ExplainCanvas()
+        self.c.open_on(app.primaryScreen())
+        self.addCleanup(self.c.close_canvas)
+
+    def run_for(self, secs, until=None):
+        end = time.monotonic() + secs
+        while time.monotonic() < end:
+            self.c._bcheck = 0
+            self.c._tick()
+            app.processEvents()
+            if until is not None and until():
+                return
+            time.sleep(0.02)
+
+    def test_follows_program(self):
+        self.assertEqual(self.c.binding.anchor, APP)
+        self.d.fg = OTHER
+        self.run_for(2, until=lambda: not self.c.isVisible())
+        self.assertFalse(self.c.isVisible())
+        self.assertTrue(self.c.is_open)                 # hidden, not closed
+        self.d.fg = OWN_WIN
+        self.run_for(0.3)
+        self.assertFalse(self.c.isVisible())            # Buddy's own windows don't bring it back
+        self.d.fg = APP
+        self.run_for(2, until=lambda: self.c.isVisible() and self.c._bvis >= 1)
+        self.assertTrue(self.c.isVisible())
+
+    def test_closes_with_program(self):
+        del self.d.rects[APP]
+        self.run_for(1, until=lambda: not self.c.is_open)
+        self.assertFalse(self.c.is_open)
+
+
 if __name__ == "__main__":
     unittest.main()

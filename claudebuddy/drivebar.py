@@ -2,6 +2,7 @@
 screen and a thin glowing border around the screen while Buddy controls the PC."""
 from __future__ import annotations
 
+import math
 import time
 
 from PySide6.QtCore import QRectF, Qt, QTimer, Signal
@@ -44,7 +45,9 @@ class DriveBar(QWidget):
         lay.setSpacing(8)
         self.dot = QLabel("●")
         self.dot.setObjectName("dot")
+        self.dot.setFixedWidth(16)             # the dot pulses in place; it never hides (that made text jump)
         self.text = QLabel("")
+        self.text.setMinimumWidth(300)         # steady pill width while the status text changes
         self.text.setMaximumWidth(620)
         lay.addWidget(self.dot)
         lay.addWidget(self.text, 1)
@@ -65,8 +68,13 @@ class DriveBar(QWidget):
         self.mode = "run"
         self.t0 = time.monotonic()
         self.blink = QTimer(self)
-        self.blink.setInterval(450)
-        self.blink.timeout.connect(lambda: self.dot.setVisible(not self.dot.isVisible() or self.mode != "run"))
+        self.blink.setInterval(50)
+        self.blink.timeout.connect(self._pulse)
+        self._width = 0
+
+    def _pulse(self):
+        a = 0.35 + 0.65 * (0.5 + 0.5 * math.sin(time.monotonic() * 4.0))
+        self.dot.setStyleSheet(f"color: rgba(217, 119, 87, {int(a * 255)}); font-size: 16px;")
 
     def set_mode(self, mode: str, text: str = ""):
         """run | paused | confirm | done"""
@@ -78,12 +86,13 @@ class DriveBar(QWidget):
         self.buttons["stop"].setText("✕")
         if text:
             self.set_text(text)
-        self.dot.setVisible(True)
+        self.dot.setStyleSheet("")
         (self.blink.start if mode == "run" else self.blink.stop)()
         self._place()
 
     def set_text(self, text: str):
-        self.text.setText(text)
+        fm = self.text.fontMetrics()
+        self.text.setText(fm.elidedText(text, Qt.ElideRight, 620))
         self.adjustSize()
         if self.isVisible():
             self._place()
@@ -93,6 +102,10 @@ class DriveBar(QWidget):
         scr = scr or QGuiApplication.primaryScreen()
         g = scr.availableGeometry()
         self.adjustSize()
+        # only grow while visible, so the pill doesn't shrink and re-centre with every status change
+        if self.isVisible() and self._width > self.width():
+            self.resize(self._width, self.height())
+        self._width = self.width()
         self.move(g.x() + (g.width() - self.width()) // 2, g.y() + g.height() - self.height() - 18)
         self.show()
         zorder.request()

@@ -479,7 +479,7 @@ class App(QObject):
         """Shake the mouse = dismiss everything: stops speech, any answer being written and any task Buddy
         is doing, and clears the drawings, the sketch tab, the guide and the captions."""
         showing = (self.speech.busy() or (self.session and self.session.busy) or self._hands_running()
-                   or self.overlay.active or self.canvas.isVisible() or self.guide.active
+                   or self.overlay.active or self.canvas.is_open or self.guide.active
                    or self.stepbar.isVisible() or self.buddy.cap.isVisible())
         if not showing:
             return
@@ -682,7 +682,7 @@ class App(QObject):
             self.hands_voice = False
             self.buddy.caption("Press Esc again to stop the task.", 2)
             return
-        busy = (self.session and self.session.busy) or self.canvas.isVisible() or self.guide.active \
+        busy = (self.session and self.session.busy) or self.canvas.is_open or self.guide.active \
             or self.overlay.active
         if busy:
             self.stop_all()
@@ -736,7 +736,7 @@ class App(QObject):
             return
         idle_for = time.time() - self.last_turn_at
         if self.last_turn_at and idle_for > self.s.idle_reset_minutes * 60 and not self.guide.active \
-                and not self.canvas.isVisible():
+                and not self.canvas.is_open:
             log.info("idle %.0fs: starting a fresh conversation", idle_for)
             self._new_session()
         title = active_window_title()
@@ -766,7 +766,7 @@ class App(QObject):
         self.tray.setIcon(self.icon_busy)
         if not internal:
             self.panel.add_user(question, bool(shots))
-        self.panel.begin_answer()
+        self.panel.begin_answer(self.turn_mode)
         self.last_turn_at = time.time()
         try:
             self.session.ask(text, images=[s.b64() for s in shots.values()])
@@ -786,6 +786,7 @@ class App(QObject):
             elif isinstance(e, Command):
                 if e.name == "mode" and isinstance(e.args, str):
                     self.turn_mode = e.args.strip().lower()
+                    self.panel.stream_kind = self.turn_mode
                 if e.name in ("step", "done"):
                     self.turn_had_step = True        # (a step to show, or the guide's own ending)
                 if e.name == "do":
@@ -799,7 +800,7 @@ class App(QObject):
             log.info("protocol issues: %s", self.parser.errors)
         self.speech.end_turn()
         self.tray.setIcon(self.icon)
-        self.panel.end_answer(self.turn_text.strip() or "(drawing)")
+        self.panel.end_answer(self.turn_text.strip(), kind=self.turn_mode)
         log.info("turn %d done (%s) in %s ms", self.turn, self.turn_mode, info.get("duration_ms"))
         if (self.turn_mode == "guide" and self.guide.active and not self.turn_had_step
                 and not self.guide.waiting and not self.guide.settling
@@ -858,7 +859,7 @@ class App(QObject):
     def _on_speaking(self, text: str):
         if self.buddy.state != "listening":
             self.buddy.set_state("speaking")
-        if self.canvas.isVisible():
+        if self.canvas.is_open:
             self.canvas.set_caption(text)
         else:
             self.buddy.caption(text)
@@ -867,7 +868,7 @@ class App(QObject):
         if self.listening:
             return
         self.buddy.set_state("idle")
-        if self.canvas.isVisible():
+        if self.canvas.is_open:
             self.canvas.show_all()
             self.canvas.set_caption("")
             self.canvas.unfocus()
@@ -920,7 +921,7 @@ class App(QObject):
             log.exception("command %s failed", n)
 
     def _open_canvas(self):
-        if not self.canvas.isVisible():
+        if not self.canvas.is_open:
             scr = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
             self.overlay.clear()
             self.canvas.open_on(scr)
@@ -937,9 +938,9 @@ class App(QObject):
 
     def _replay(self):
         if self.speech.record:
-            if self.turn_mode == "explain" and not self.canvas.isVisible():
+            if self.turn_mode == "explain" and not self.canvas.is_open:
                 self._open_canvas()
-            if self.canvas.isVisible() and self.canvas.lay:
+            if self.canvas.is_open and self.canvas.lay:
                 self.canvas.visible = {}
             self.speech.replay()
 
@@ -1026,6 +1027,7 @@ class App(QObject):
         what = step.get("keys") if step.get("action") == "key" else (step.get("text") or step.get("label") or "")
         scr = QGuiApplication.screenAt(QCursor.pos())
         self.stepbar.show_step(int(step.get("n", g.count) or g.count), f"{verb} {what}".strip(), scr)
+        self.panel.add_step(int(step.get("n", g.count) or g.count), f"{verb} {what}".strip())
         if step.get("action") == "key":
             self.watch.arm("key", None, keys=str(step.get("keys", "")))
             self.guide.waiting = True
@@ -1191,6 +1193,7 @@ class App(QObject):
         self.stepbar.show_step(0, "✓ Done" + (f" - {summary}" if summary else ""),
                                QGuiApplication.screenAt(QCursor.pos()))
         QTimer.singleShot(5000, lambda: None if self.guide.active else self.stepbar.hide())
+        self.panel.add_note("✓ Done" + (f" - {summary}" if summary else ""))
         self._guide_end(quiet=True, keep_bar=True)
 
     def _guide_end(self, quiet: bool = False, say: str = "", keep_bar: bool = False):

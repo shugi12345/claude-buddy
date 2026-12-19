@@ -8,8 +8,12 @@
 - **Sketch tab:** explanations open in a large floating whiteboard in the middle of the screen instead of
   dimming the whole screen, drawn smoothly at 60 fps. Drag it, resize it, make it big, replay it; it never
   takes your keyboard.
-- **Highlights stay with their window:** they hide when you switch programs, come back with it, follow it
-  when it moves and disappear when it closes. Captions always stay on top of everything Buddy draws.
+- **Explanations stay with their program:** pointers, guide highlights and the sketch tab hide when you
+  switch to another program, come back with it, follow it when it moves and close when it closes.
+  Captions always stay on top of everything Buddy draws, and labels and notes keep clear of each other.
+- **Clearer chat window:** your questions in bubbles, each reply labelled (answer, sketch, guide, doing it)
+  and split into short paragraphs, guide steps listed one per line.
+- **Steady task pill:** the status dot pulses in place instead of blinking, so the text no longer jumps.
 - **Buddy's cursor only appears when it's needed:** while you talk, while it thinks or points, and during a
   guide or task (Settings can keep it always on).
 - **Shake the mouse to clear everything:** stops talking and any task, and removes drawings, the sketch

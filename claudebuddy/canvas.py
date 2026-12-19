@@ -19,6 +19,7 @@ from PySide6.QtWidgets import QWidget
 from . import layout as L
 from . import sketch as S
 from . import winutil, zorder
+from .binding import WindowBinding
 
 # ------------------------------------------------------------------ look
 PAPER = QColor(252, 249, 243)
@@ -236,10 +237,19 @@ class ExplainCanvas(QWidget):
         self._anim.setEasingCurve(QEasingCurve.OutCubic)
         self._last_change = time.monotonic()
         zorder.register(zorder.SKETCH, lambda: self)
+        self.is_open = False
+        # The tab belongs to the program you asked about: hidden while another program is in front.
+        self.binding = WindowBinding()
+        self._bvis = 1.0
+        self._bwant = 1.0
+        self._bcheck = 0.0
+        self._btick = time.monotonic()
 
     def _tick(self):
         """Repaint only while something is moving (smooth, and idle when the picture is finished)."""
         now = time.monotonic()
+        if not self._follow_program(now):
+            return
         latest = max([self._last_change, self.scene_t, self.focus_t] + list(self.visible.values())
                      + [t for _n, _t, t in self.notes]) if self.lay else self._last_change
         if now - latest < 1.6 or self.old or self._anim.state() == QPropertyAnimation.Running:
@@ -253,6 +263,9 @@ class ExplainCanvas(QWidget):
         self.big = False
         self._paths = {}
         self._anim.stop()
+        self.is_open = True
+        self.binding.bind()
+        self._bvis = self._bwant = 1.0
         self._place(QRectF(0, 0, 760, 520), animate=False)
         self.setWindowOpacity(0.0)
         self.show()
@@ -263,6 +276,28 @@ class ExplainCanvas(QWidget):
             self._native = True
         self.timer.start()
 
+    def _follow_program(self, now: float) -> bool:
+        """Hide while another program is in front, come back with it, close if it closes."""
+        dt = min(0.1, now - self._btick)
+        self._btick = now
+        if now - self._bcheck >= 0.1:
+            self._bcheck = now
+            ok = self.binding.check()
+            if ok is None:
+                self.close_canvas()
+                return False
+            self._bwant = 1.0 if ok else 0.0
+        if self._bvis != self._bwant:
+            step = dt / 0.15
+            self._bvis = min(1.0, self._bvis + step) if self._bwant > self._bvis else max(0.0, self._bvis - step)
+            if self._bvis <= 0 and self.isVisible():
+                self.hide()
+            elif self._bvis > 0 and not self.isVisible():
+                self.show()
+                zorder.request()
+            self.setWindowOpacity(self._bvis)
+        return self.isVisible()
+
     def _fade_in(self):
         self._fade = QPropertyAnimation(self, b"windowOpacity", self)
         self._fade.setDuration(220)
@@ -272,7 +307,9 @@ class ExplainCanvas(QWidget):
         self._fade.start()
 
     def close_canvas(self):
-        if self.isVisible():
+        if self.is_open:
+            self.is_open = False
+            self.binding.clear()
             self._anim.stop()
             self.hide()
             self.setWindowOpacity(1.0)
@@ -681,6 +718,7 @@ class ExplainCanvas(QWidget):
         if not self.lay:
             return
         body = self._body()
+        placed: list[QRectF] = []
         for k, (near, text, t0) in enumerate(self.notes):
             r = self.lay.nodes.get(near)
             if not r:
@@ -690,14 +728,10 @@ class ExplainCanvas(QWidget):
             qp.setOpacity(a)
             qp.setFont(F_NOTE)
             fm = QFontMetricsF(F_NOTE)
-            br = fm.boundingRect(QRectF(0, 0, 190, 400), Qt.TextWordWrap, text)
+            br = fm.boundingRect(QRectF(0, 0, 210, 400), Qt.TextWordWrap, text)
             w, h = br.width() + 22, br.height() + 16
-            right = self._map(QPointF(r.x + r.w, r.y))
-            left = self._map(QPointF(r.x, r.y))
-            x = right.x() + 10 if right.x() + 10 + w <= body.right() + PAD * 0.6 else left.x() - 10 - w
-            x = max(body.left() - PAD * 0.6, x)
-            y = max(body.top() - 6, min(right.y() - 14, body.bottom() - h))
-            box = QRectF(x, y, w, h)
+            box = self._note_box(k, r, w, h, body, placed)
+            placed.append(box)
             c = box.center()
             qp.translate(c)
             qp.rotate(-2.5 if k % 2 == 0 else 2)
@@ -710,6 +744,63 @@ class ExplainCanvas(QWidget):
             qp.setPen(INK)
             qp.drawText(box.adjusted(11, 8, -11, -8), text, _opt(text, center=False))
             qp.restore()
+
+    def _obstacles(self) -> list[QRectF]:
+        """Everything a note shouldn't cover, in widget coordinates (boxes, groups' titles, arrows, labels)."""
+        key = (id(self.sk), round(self.scale, 3), round(self.off.x()), round(self.off.y()))
+        if getattr(self, "_obs_key", None) == key:
+            return self._obs
+        obs = []
+        lay, sk = self.lay, self.sk
+        for r in lay.nodes.values():
+            a, b = self._map(QPointF(r.x, r.y)), self._map(QPointF(r.x + r.w, r.y + r.h))
+            obs.append(QRectF(a, b).adjusted(-8, -8, 8, 8))
+        for r in lay.groups.values():                       # the group's title line
+            a = self._map(QPointF(r.x, r.y))
+            obs.append(QRectF(a.x(), a.y(), r.w * self.scale, 30 * self.scale))
+        if sk:
+            for e in lay.edges:
+                pts = sk.shapes[e.id]["strokes"][0]
+                for p in pts[::2]:
+                    q = self._map(p)
+                    obs.append(QRectF(q.x() - 6, q.y() - 6, 12, 12))
+            for box in sk.label_boxes.values():
+                a, b = self._map(box.topLeft()), self._map(box.bottomRight())
+                obs.append(QRectF(a, b))
+        self._obs_key, self._obs = key, obs
+        return obs
+
+    def _note_box(self, k: int, r, w: float, h: float, body: QRectF, placed: list[QRectF]) -> QRectF:
+        """Try spots around the box and keep the one that covers the least (boxes, arrows, other notes)."""
+        cache = getattr(self, "_note_cache", {})
+        ck = (k, id(self.sk), round(self.scale, 3), round(self.off.x()), round(self.off.y()), round(w), round(h))
+        if ck in cache:
+            return cache[ck]
+        tl, br_ = self._map(QPointF(r.x, r.y)), self._map(QPointF(r.x + r.w, r.y + r.h))
+        cx = (tl.x() + br_.x()) / 2
+        g = 12
+        cands = [QRectF(br_.x() + g, tl.y() - 10, w, h),            # right
+                 QRectF(tl.x() - g - w, tl.y() - 10, w, h),         # left
+                 QRectF(cx - w / 2, tl.y() - g - h, w, h),          # above
+                 QRectF(cx - w / 2, br_.y() + g, w, h),             # below
+                 QRectF(br_.x() + g, br_.y() - h + 10, w, h),       # right, lower
+                 QRectF(tl.x() - g - w, br_.y() - h + 10, w, h),    # left, lower
+                 QRectF(br_.x() - w * 0.3, tl.y() - g - h, w, h),   # above right
+                 QRectF(tl.x() - w * 0.7, br_.y() + g, w, h)]       # below left
+        area = body.adjusted(-PAD * 0.5, -4, PAD * 0.5, 4)
+        obs = self._obstacles() + placed
+
+        def cost(c: QRectF) -> float:
+            out = c.width() * c.height() - c.intersected(area).width() * c.intersected(area).height()
+            hit = sum(c.intersected(o).width() * c.intersected(o).height() for o in obs if c.intersects(o))
+            return out * 4 + hit
+        best = min(enumerate(cands), key=lambda ic: (cost(ic[1]), ic[0]))[1]
+        if cost(best) > 0:                                        # nothing clean: keep it on the paper at least
+            best.moveLeft(max(area.left(), min(best.left(), area.right() - w)))
+            best.moveTop(max(area.top(), min(best.top(), area.bottom() - h)))
+        cache[ck] = best
+        self._note_cache = cache
+        return best
 
     def _draw_chrome(self, qp, card: QRectF):
         # top bar: title + buttons

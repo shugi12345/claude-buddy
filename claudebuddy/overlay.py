@@ -340,6 +340,8 @@ class OverlayWindow(QWidget):
         qp.setOpacity(self.ctl.opacity())
         now = time.monotonic()
         pulse = (math.sin(now * 5) + 1) / 2
+        self._placed: list[QRectF] = []          # labels drawn this frame (they mustn't overlap)
+        self._shapes = [(id(it), self._shape_rect(it)) for it in self.ctl.items if now >= it.appear_at]
         for it in self.ctl.items:
             if now < it.appear_at:
                 continue
@@ -457,6 +459,8 @@ class OverlayWindow(QWidget):
             y = (avoid.top() - h - 8) if avoid is not None else (self.height() - h - 6)
         y = max(6, y)
         box = QRectF(x, y, w, h)
+        box = self._free_spot(box, id(it))
+        self._placed.append(box)
         qp.setPen(Qt.NoPen)
         qp.setBrush(QColor(0, 0, 0, 60))
         qp.drawRoundedRect(box.translated(0, 2), 9, 9)
@@ -465,6 +469,37 @@ class OverlayWindow(QWidget):
         qp.drawRoundedRect(box, 9, 9)
         qp.setPen(QColor("white"))
         qp.drawText(box.adjusted(10, 6, -10, -6), Qt.TextWordWrap, text)
+
+    def _shape_rect(self, it: Item) -> QRectF:
+        if it.snapped:
+            l, t, r, b = it.snapped
+            return QRectF(self.p(l, t), self.p(r, b)).adjusted(-8, -8, 8, 8)
+        if it.type == "box":
+            return QRectF(self.p(it.x, it.y), self.p(it.x + it.w, it.y + it.h)).adjusted(-6, -6, 6, 6)
+        c = self.p(it.x, it.y)
+        rad = max(it.w, it.h, 40) / 2 / self.dpr + 8 if it.type == "circle" else 22
+        return QRectF(c.x() - rad, c.y() - rad, rad * 2, rad * 2)
+
+    def _free_spot(self, box: QRectF, own: int = 0) -> QRectF:
+        """Move a label off other labels and off the highlighted shapes (down first, then up, then sideways)."""
+        def bad(b):
+            return any(b.intersects(o) for o in self._placed) or \
+                any(b.intersects(o) for k, o in getattr(self, "_shapes", []) if k != own)
+        if not bad(box):
+            return box
+        step = box.height() + 6
+        for dx, dy in [(0, step), (0, -step), (0, 2 * step), (0, -2 * step), (box.width() + 8, 0),
+                       (-(box.width() + 8), 0), (0, 3 * step)]:
+            b = box.translated(dx, dy)
+            if b.left() < 4 or b.top() < 4 or b.right() > self.width() - 4 or b.bottom() > self.height() - 4:
+                continue
+            if not bad(b):
+                return b
+        for dy in [step, 2 * step, 3 * step]:                   # at least don't cover another label
+            b = box.translated(0, dy)
+            if b.bottom() <= self.height() - 4 and not any(b.intersects(o) for o in self._placed):
+                return b
+        return box
 
     def _draw_buddy(self, qp, c: QPointF):
         if not self.rect().adjusted(-40, -40, 40, 40).contains(c.toPoint()):

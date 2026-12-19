@@ -1,6 +1,8 @@
 """The floating chat panel."""
 from __future__ import annotations
 
+import html
+import re
 import time
 
 from PySide6.QtCore import QPoint, QSize, Qt, QTimer, Signal
@@ -268,8 +270,9 @@ class Panel(QWidget):
         self.messages.append({"role": "user", "text": text, "shot": with_shot})
         self.render()
 
-    def begin_answer(self):
+    def begin_answer(self, kind: str = "answer"):
         self.streaming = ""
+        self.stream_kind = kind
         self.set_busy(True)
 
     def append_delta(self, chunk: str):
@@ -277,9 +280,17 @@ class Panel(QWidget):
         if not self._render_timer.isActive():
             self._render_timer.start()
 
-    def end_answer(self, full: str, note: str = ""):
-        text = visible_text(full) or "_(Claude didn't write anything - maybe it only drew on the screen.)_"
-        self.messages.append({"role": "assistant", "text": text + (f"\n\n_{note}_" if note else "")})
+    def end_answer(self, full: str, note: str = "", kind: str = "answer"):
+        text = visible_text(full)
+        if not text and kind == "do":
+            return self._end_quiet()             # the hands report on their own
+        text = text or "(I only drew on the screen this time.)"
+        self.messages.append({"role": "assistant", "text": text, "kind": kind, "note": note})
+        self.streaming = ""
+        self.set_busy(False)
+        self.render()
+
+    def _end_quiet(self):
         self.streaming = ""
         self.set_busy(False)
         self.render()
@@ -292,6 +303,10 @@ class Panel(QWidget):
 
     def add_note(self, text: str):
         self.messages.append({"role": "note", "text": text})
+        self.render()
+
+    def add_step(self, n, text: str):
+        self.messages.append({"role": "step", "n": n, "text": text})
         self.render()
 
     def clear_chat(self):
@@ -308,25 +323,19 @@ class Panel(QWidget):
 
 
     def render(self):
+        """Chat as clear blocks: your message, then Buddy's reply labelled with what it did, in short
+        paragraphs; steps and status lines on their own rows. (No blinking cursor: it made text jump.)"""
         sb = self.view.verticalScrollBar()
         at_bottom = sb.value() >= sb.maximum() - 30
-        parts = []
-        for m in self.messages:
-            if m["role"] == "user":
-                q = m["text"].replace("\n", "\n> ")
-                parts.append(f"> {q}")
-            elif m["role"] == "assistant":
-                parts.append(m["text"])
-            elif m["role"] == "error":
-                parts.append(f"**⚠ {m['text']}**")
-            else:
-                parts.append(f"*{m['text']}*")
-        if self.streaming or self.btn_stop.isVisible():
-            parts.append(visible_text(self.streaming) + " ▍")
-        if not parts:
+        blocks = [_block(m) for m in self.messages]
+        live = visible_text(self.streaming) if self.streaming else ""
+        if live:
+            blocks.append(_block({"role": "assistant", "text": live, "kind": getattr(self, "stream_kind", "answer"),
+                                  "live": True}))
+        if not blocks:
             self.set_welcome()
             return
-        self.view.setMarkdown("\n\n".join(parts))
+        self.view.setHtml(f'<body style="{BODY}">' + "".join(blocks) + "</body>")
         if at_bottom or self.streaming:
             sb.setValue(sb.maximum())
 
@@ -387,6 +396,63 @@ class Panel(QWidget):
     def resizeEvent(self, e):  # noqa: N802
         super().resizeEvent(e)
         self.settings.panel_width, self.settings.panel_height = self.width(), self.height()
+
+
+# ------------------------------------------------------------------ chat rendering
+BODY = "font-size:14px; color:#ece6e0;"
+KIND_LABEL = {"answer": "Answer", "explain": "Explained with a sketch", "guide": "Step-by-step guide",
+              "do": "Doing it", "region": "About the area you picked"}
+
+
+def _esc(t: str) -> str:
+    t = html.escape(t)
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+
+
+def _rtl(t: str) -> bool:
+    letters = [c for c in t if c.isalpha()]
+    return bool(letters) and sum("\u0590" <= c <= "\u05ff" for c in letters) / len(letters) > 0.3
+
+
+def paragraphs(text: str, per: int = 2) -> list[str]:
+    """Split an answer into short paragraphs (its own line breaks, then about two sentences each)."""
+    out = []
+    for para in re.split(r"\n\s*\n|\n", text.strip()):
+        para = para.strip()
+        if not para:
+            continue
+        sents = re.split(r"(?<=[.!?])\s+(?=[A-Z\u0590-\u05ff0-9\"'(])", para)
+        for i in range(0, len(sents), per):
+            out.append(" ".join(sents[i:i + per]))
+    return out
+
+
+def _dir(t: str) -> str:
+    return ' dir="rtl" align="right"' if _rtl(t) else ""
+
+
+def _block(m: dict) -> str:
+    role, text = m["role"], m.get("text", "")
+    if role == "user":
+        return (f'<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:12px;"><tr>'
+                f'<td width="18%"></td><td bgcolor="#3a2f28" style="padding:9px 12px; border-radius:12px;">'
+                f'<div style="color:#c9a594; font-size:11px; margin-bottom:3px;">You</div>'
+                f'<div{_dir(text)} style="color:#f6f1ec;">{_esc(text)}</div></td></tr></table>')
+    if role == "assistant":
+        label = KIND_LABEL.get(m.get("kind", "answer"), "Answer")
+        paras = "".join(f'<p{_dir(p)} style="margin:0 0 8px 0; line-height:140%;">{_esc(p)}</p>'
+                        for p in paragraphs(text))
+        note = f'<p style="color:#9d9189; font-size:12px; margin:0;">{_esc(m["note"])}</p>' if m.get("note") else ""
+        return (f'<div style="margin-top:12px;"><span style="color:#d97757; font-weight:600;">✳ Buddy</span>'
+                f'<span style="color:#8d827a; font-size:12px;">  ·  {label}</span></div>'
+                f'<div style="margin-top:4px;">{paras}{note}</div>')
+    if role == "error":
+        return (f'<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:10px;"><tr>'
+                f'<td bgcolor="#4a2420" style="padding:8px 12px; color:#ffd9d2;">⚠  {_esc(text)}</td></tr></table>')
+    if role == "step":
+        return (f'<div style="margin:6px 0 0 4px; color:#f0c9b6;">'
+                f'<span style="color:#d97757; font-weight:600;">Step {m.get("n", "")}</span>  {_esc(text)}</div>')
+    return f'<div style="margin-top:8px; color:#a99d94; font-size:12px;">{_esc(text)}</div>'
 
 
 def make_icon_pixmap(size: int = 64, busy: bool = False) -> QPixmap:

@@ -380,8 +380,12 @@ class ExplainCanvas(QWidget):
         alt = L.layout(dict(scene, layout="flow" if kind == "layers" else "layers"), measure)
         scr = self.screen_ or QGuiApplication.primaryScreen()
         g = scr.availableGeometry()
-        mw, mh = limits(g)
-        mw, mh = mw - 2 * PAD - 2 * SHADOW, mh - 2 * PAD - HEADER - 90 - 2 * SHADOW
+        if self.big or self.user_geom is not None:     # the tab's size is fixed: judge by the room it has
+            b = self._body()
+            mw, mh = b.width(), b.height()
+        else:
+            mw, mh = limits(g)
+            mw, mh = mw - 2 * PAD - 2 * SHADOW, mh - 2 * PAD - HEADER - 90 - 2 * SHADOW
 
         def score(x):       # how big it can be drawn; wide shapes suit a small tab better
             return min(mw / max(1, x.width), mh / max(1, x.height)) * (1.25 if x.width >= x.height else 1.0)

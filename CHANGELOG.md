@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **New README** with GIFs recorded from the app: sketching, tables, follow-along zoom and a step-by-step
+  guide, plus a gallery of everything the sketch tab can draw. `tools/make_media.py` re-records them.
+- The sketch tab picks its diagram direction from its real size when you've resized it or made it big.
+
 ## 1.1.0 - 2026-12-18
 
 - **Richer sketches:** tables, numbered/bulleted lists, bar charts and code snippets; box shapes

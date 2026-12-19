@@ -5,6 +5,7 @@ import datetime
 import json
 import os
 import re
+import sys
 
 from .config import APP_DIR
 
@@ -74,11 +75,16 @@ def field_risk(name: str, is_password: bool) -> tuple[str, str]:
 
 
 def _paths_in(cmd: str) -> list[str]:
-    return re.findall(r"([A-Za-z]:[\\/][^\s'\"|;&]*|~[\\/][^\s'\"|;&]*|/[a-z]/[^\s'\"|;&]*)", cmd)
+    if sys.platform == "win32":
+        return re.findall(r"([A-Za-z]:[\\/][^\s'\"|;&]*|~[\\/][^\s'\"|;&]*|/[a-z]/[^\s'\"|;&]*)", cmd)
+    return re.findall(r"(?:(?<=\s)|(?<=^)|(?<=[\"'=]))((?:~|/)[^\s'\"|;&]*)", cmd)
 
 
 def _win_path(path: str) -> str:
-    m = re.match(r"^/([a-zA-Z])(/.*)?$", path)          # Git Bash style /c/Users/... -> C:\Users\...
+    """A path as this OS spells it (Git Bash /c/Users/... -> C:\\Users\\... on Windows)."""
+    if sys.platform != "win32":
+        return os.path.expanduser(path)
+    m = re.match(r"^/([a-zA-Z])(/.*)?$", path)
     if m:
         path = m.group(1).upper() + ":" + (m.group(2) or "/")
     return os.path.expanduser(path).replace("/", "\\")
@@ -88,9 +94,22 @@ def _inside(path: str, roots: list[str]) -> bool:
     p = os.path.normcase(os.path.abspath(_win_path(path)))
     for r in roots:
         rr = os.path.normcase(os.path.abspath(r))
-        if p == rr or p.startswith(rr.rstrip("\\") + "\\"):
+        if p == rr or p.startswith(rr.rstrip(os.sep) + os.sep):
             return True
     return False
+
+
+PROGRAM_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OWN_MSG = ("that's Claude Buddy's own program or settings - Buddy doesn't change itself. "
+           "To change Buddy, ask Claude Code to do it")
+
+
+def is_own(path: str, workspace: str) -> bool:
+    """Claude Buddy's own program files or settings (its scratch workspace doesn't count)."""
+    try:
+        return _inside(path, [PROGRAM_DIR, APP_DIR]) and not _inside(path, [workspace])
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def shell_risk(cmd: str, workspace: str, allowed: list[str]) -> tuple[str, str]:
@@ -101,6 +120,8 @@ def shell_risk(cmd: str, workspace: str, allowed: list[str]) -> tuple[str, str]:
     parts = [p for p in re.split(r"\s*(?:&&|\|\||;|\|)\s*", c) if p.strip()]
     if parts and all(READONLY_CMDS.match(p) for p in parts) and not re.search(r"[^2]>\s*\S", c):
         return "ok", ""
+    if any(is_own(p, workspace) for p in _paths_in(c)):
+        return "never", OWN_MSG
     m = DESTRUCTIVE_CMDS.search(c)
     if m:
         paths = _paths_in(c)
@@ -119,6 +140,8 @@ def shell_risk(cmd: str, workspace: str, allowed: list[str]) -> tuple[str, str]:
 def file_risk(tool: str, path: str, workspace: str, allowed: list[str]) -> tuple[str, str]:
     if tool in ("Read", "Glob", "Grep"):
         return "ok", ""
+    if path and is_own(path, workspace):
+        return "never", OWN_MSG
     if path and not _inside(path, [workspace] + allowed):
         return "ask", f"change the file {os.path.basename(path)} (outside the folders you allowed)"
     return "ok", ""

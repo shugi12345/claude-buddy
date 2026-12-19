@@ -37,7 +37,7 @@ class Settings:
     voice_he: str = "he-IL-HilaNeural"
     speech_rate: int = 5                      # percent faster/slower than normal
     captions: bool = True
-    buddy_always: bool = True                 # show the buddy next to the mouse all the time
+    buddy_always: bool = False                # show the buddy next to the mouse all the time (default: only when needed)
     mic_name: str = ""                        # blank = automatic (skips virtual mics)
     stt_model: str = "large-v3-turbo"
     stt_device: str = "auto"                  # auto | cuda | cpu
@@ -64,6 +64,7 @@ class Settings:
     panel_opacity: float = 0.97
     extra_instructions: str = ""
     first_run_done: bool = False
+    settings_rev: int = 2                     # bumped when a default changes for everyone
 
     @classmethod
     def load(cls) -> "Settings":
@@ -71,6 +72,8 @@ class Settings:
         try:
             with open(SETTINGS_PATH, encoding="utf-8") as f:
                 data = json.load(f)
+            if isinstance(data, dict) and "settings_rev" not in data:
+                s.settings_rev = 1             # saved by an older version
             names = {f.name: f.type for f in fields(cls)}
             for k, v in data.items():
                 if k in names and type(v) is type(getattr(s, k)):
@@ -81,6 +84,9 @@ class Settings:
             pass
         except Exception:
             log.exception("settings file unreadable; using defaults")
+        if s.settings_rev < 2:
+            s.buddy_always = False             # rev 2: the cursor shows only when it's needed
+            s.settings_rev = 2
         if s.model not in MODELS and not s.model.startswith("claude-"):
             s.model = "sonnet"
         s.max_image_edge = max(512, min(2576, s.max_image_edge))

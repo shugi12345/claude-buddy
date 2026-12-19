@@ -5,8 +5,20 @@
 - **Linux (Debian/Ubuntu):** new `install.sh` installer (per-user; sudo only for system packages and the
   optional "full control" permissions) with an app-menu entry, uninstaller and optional autostart.
   See the README's Linux section for what works on X11 and on Wayland.
-- **Sketch tab:** explanations open in a small floating whiteboard in the corner instead of dimming the
-  whole screen. Drag it, resize it, make it big, replay it; it never takes your keyboard.
+- **Sketch tab:** explanations open in a large floating whiteboard in the middle of the screen instead of
+  dimming the whole screen, drawn smoothly at 60 fps. Drag it, resize it, make it big, replay it; it never
+  takes your keyboard.
+- **Highlights stay with their window:** they hide when you switch programs, come back with it, follow it
+  when it moves and disappear when it closes. Captions always stay on top of everything Buddy draws.
+- **Buddy's cursor only appears when it's needed:** while you talk, while it thinks or points, and during a
+  guide or task (Settings can keep it always on).
+- **Shake the mouse to clear everything:** stops talking and any task, and removes drawings, the sketch
+  tab and the guide.
+- **Guide fixes:** after a step, Buddy waits until you've stopped clicking before it looks, so steps that
+  need two clicks are seen correctly; and a guide always ends with "✓ Done" instead of staying open.
+- **"Write this in Claude Code / ChatGPT / the chat":** Buddy types your words there exactly instead of
+  trying to do what they say, and it never changes its own program files.
+- **Microphones and speakers** plugged in or switched while Buddy runs are picked up automatically.
 - **Hand-drawn diagrams:** pencil outlines, marker fills and handwriting labels, drawn in as they're
   spoken; the part being discussed gets circled in orange marker.
 - **Clearer diagrams:** Claude gets concrete rules (one idea per sketch, 3-8 short-labelled boxes, every box

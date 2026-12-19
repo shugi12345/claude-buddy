@@ -106,6 +106,9 @@ class Bridge(QObject):
     stt_ready = Signal(bool)
 
 
+
+GUIDE_QUIET_S = 0.9      # after a step's click, wait this long with no more clicks/keys before looking
+
 class Guide:
     def __init__(self):
         self.active = False
@@ -117,6 +120,8 @@ class Guide:
         self.settling = ""             # "", "hit", "next", "off"...
         self.off_extra = ""
         self.screen_bounds = None      # physical rect of the step's monitor
+        self.done_turn = -1            # turn in which @done arrived: later plan/step commands of it are ignored
+        self.last_input = 0.0          # last click/key while we wait for the screen to settle
 
     def summary(self) -> str:
         return f"goal '{self.goal}', {self.count} step(s) given so far" if self.active else ""
@@ -236,6 +241,7 @@ class App(QObject):
         self.watch_timer.timeout.connect(self._watch_tick)
         self.watch_timer.start()
 
+        self.buddy.keep_visible = lambda: bool(self.guide.active or self.hands.active)
         self.buddy.set_state("idle" if self.s.buddy_always else "hidden")
         self.stt.load_async(on_done=lambda ok: self.br.stt_ready.emit(ok))
         if mock:
@@ -780,8 +786,8 @@ class App(QObject):
             elif isinstance(e, Command):
                 if e.name == "mode" and isinstance(e.args, str):
                     self.turn_mode = e.args.strip().lower()
-                if e.name == "step":
-                    self.turn_had_step = True
+                if e.name in ("step", "done"):
+                    self.turn_had_step = True        # (a step to show, or the guide's own ending)
                 if e.name == "do":
                     self.pending_do = e.args if isinstance(e.args, dict) else {"task": str(e.args)}
                     continue
@@ -795,6 +801,13 @@ class App(QObject):
         self.tray.setIcon(self.icon)
         self.panel.end_answer(self.turn_text.strip() or "(drawing)")
         log.info("turn %d done (%s) in %s ms", self.turn, self.turn_mode, info.get("duration_ms"))
+        if (self.turn_mode == "guide" and self.guide.active and not self.turn_had_step
+                and not self.guide.waiting and not self.guide.settling
+                and not (self.pending and self.pending[2] == "guide")):
+            # No next step and no @done: nothing is left to show, so close the guide instead of leaving
+            # the last step hanging (after the answer has been spoken).
+            log.info("guide: turn ended without a next step - finishing")
+            self._guide_finish("")
         if self.pending_do:
             do, self.pending_do = self.pending_do, None
             self._start_do(do, self.turn_lang)
@@ -894,6 +907,8 @@ class App(QObject):
                 self.canvas.note(str(cmd.arg("near", "")), str(cmd.arg("text", "")))
             elif n == "point" and isinstance(cmd.args, dict):
                 self._resolve_target(cmd.args, kind="point")
+            elif n in ("plan", "step") and self.guide.done_turn == self.turn:
+                log.info("guide: ignoring @%s after @done", n)
             elif n == "plan":
                 self.guide.active = True
                 self.guide.goal = str(cmd.arg("goal", ""))
@@ -1023,7 +1038,12 @@ class App(QObject):
         self._resolve_target(step, kind="step")
 
     def _on_mouse(self, kind: str, x: int, y: int):
-        if not self.guide.active or not self.guide.waiting or self.guide.settling:
+        g = self.guide
+        if not g.active or not (g.waiting or g.settling):
+            return
+        if g.settling:
+            if kind in ("ldown", "rdown", "mdown", "wheel"):
+                self._guide_more_input()
             return
         if x < 0 or y < 0:
             # Wayland: we know a click happened but not where - look at the screen to see what it did
@@ -1050,6 +1070,9 @@ class App(QObject):
             self._start_off_target(x, y)
 
     def _on_key(self, vk: int, down: bool):
+        if self.guide.active and self.guide.settling and down:
+            self._guide_more_input()
+            return
         if not self.guide.active or not self.guide.waiting:
             return
         if self.watch.on_key(vk, down) == "hit":
@@ -1061,9 +1084,10 @@ class App(QObject):
             return
         g.waiting = False
         g.settling = reason
+        g.last_input = time.monotonic()
         self.watch.disarm()
-        self.hooks.set_mouse_watch(False)
-        self.hooks.watch_keys = False
+        self.hooks.set_mouse_watch(True)     # more clicks (a double click, a menu, then its item) restart
+        self.hooks.watch_keys = True         # the wait, so Buddy only looks after the LAST one
         self.overlay.clear()                 # the step's highlight disappears right away
         self.buddy.release()
         if reason in ("hit", "next", "skip"):
@@ -1076,6 +1100,7 @@ class App(QObject):
     def _start_off_target(self, x: int, y: int):
         g = self.guide
         g.settling = "off"
+        g.last_input = time.monotonic()
         try:
             name = ""
             if getattr(snap, "auto", None):
@@ -1099,11 +1124,21 @@ class App(QObject):
         except Exception:  # noqa: BLE001
             return None
 
+    def _guide_more_input(self):
+        """Another click/key while we wait: start waiting again so the screenshot shows the end result."""
+        g = self.guide
+        g.last_input = time.monotonic()
+        self.settler.start(baseline=self.settler.baseline)
+
     def _settle_tick(self):
         f = self._frame()
         if f is None or not self.settler.feed(f):
             return
+        if time.monotonic() - self.guide.last_input < GUIDE_QUIET_S:
+            return                           # you're still clicking/typing: wait for a quiet moment
         self.settle_timer.stop()
+        self.hooks.set_mouse_watch(False)
+        self.hooks.watch_keys = False
         g = self.guide
         reason, g.settling = g.settling, ""
         if not g.active:
@@ -1118,6 +1153,8 @@ class App(QObject):
                 self._guide_continue("off", g.off_extra)
             else:
                 self.settler.baseline = f      # nothing happened (focus click) - keep waiting
+                self.hooks.set_mouse_watch(self.watch.needs_mouse())
+                self.hooks.watch_keys = self.watch.needs_keys()
             return
         self._guide_continue(reason)
 
@@ -1146,6 +1183,11 @@ class App(QObject):
             self._guide_step_done(cmd)
 
     def _guide_finish(self, summary: str):
+        self.guide.done_turn = self.turn
+        if self.pending and self.pending[2] == "guide":
+            self.pending = None                 # no more guide follow-ups / screenshots
+        if self.session and self.session.busy:
+            self.session.interrupt()            # nothing more to explain after @done
         self.stepbar.show_step(0, "✓ Done" + (f" - {summary}" if summary else ""),
                                QGuiApplication.screenAt(QCursor.pos()))
         QTimer.singleShot(5000, lambda: None if self.guide.active else self.stepbar.hide())
@@ -1155,12 +1197,16 @@ class App(QObject):
         g = self.guide
         g.active, g.waiting, g.settling, g.step = False, False, "", {}
         g.token += 1
+        g.goal, g.count, g.off_extra, g.screen_bounds = "", 0, "", None
+        if self.pending and self.pending[2] == "guide":
+            self.pending = None
         self.watch.disarm()
         self.settle_timer.stop()
         self.hooks.set_mouse_watch(False)
         self.hooks.watch_keys = False
         self.overlay.clear()
         self.buddy.release()
+        self.buddy.hide_now()
         if not keep_bar:
             self.stepbar.hide()
         if say:

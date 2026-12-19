@@ -41,15 +41,35 @@ class ShellRisk(unittest.TestCase):
             self.assertEqual(shell_risk(c, WS, [])[0], "ok", c)
 
     def test_destructive_outside(self):
-        for c in ["rm -rf D:/Coding/ClaudeBuddy", "Remove-Item C:\\Users\\x\\Documents\\a.txt",
+        for c in ["rm -rf D:/Coding/SomeProject", "Remove-Item C:\\Users\\x\\Documents\\a.txt",
                   "git push origin main", "reg add HKCU\\Software\\X", "Stop-Process -Name chrome",
                   "winget install vlc", "del D:\\important.txt", "Start-Process cmd -Verb RunAs"]:
             self.assertEqual(shell_risk(c, WS, [])[0], "ask", c)
 
+    def test_never_changes_itself(self):
+        from claudebuddy.safety import PROGRAM_DIR
+        own = os.path.join(PROGRAM_DIR, "claudebuddy", "app.py")
+        self.assertEqual(shell_risk(f'sed -i "s/a/b/" "{own}"', WS, [])[0], "never")
+        self.assertEqual(file_risk("Edit", own, WS, [PROGRAM_DIR])[0], "never")    # even if allowed
+        self.assertEqual(file_risk("Read", own, WS, [])[0], "ok")                  # reading is fine
+        self.assertEqual(shell_risk(f'ls "{PROGRAM_DIR}"', WS, [])[0], "ok")
+
+    @unittest.skipIf(sys.platform == "win32", "Linux paths")
+    def test_linux_paths(self):
+        ws = "/home/u/.config/ClaudeBuddy/workdir"
+        self.assertEqual(shell_risk("rm -rf /home/u/Documents/x", ws, [])[0], "ask")
+        self.assertEqual(shell_risk(f"rm {ws}/a.txt", ws, [])[0], "ok")
+        self.assertEqual(shell_risk("echo hi > /home/u/notes.txt", ws, [])[0], "ask")
+        self.assertEqual(shell_risk("echo hi > /home/u/notes.txt", ws, ["/home/u"])[0], "ok")
+        self.assertEqual(file_risk("Write", "/home/u/a.txt", ws, [])[0], "ask")
+        self.assertEqual(file_risk("Write", "~/a.txt", ws, [os.path.expanduser("~")])[0], "ok")
+
+    @unittest.skipIf(sys.platform != "win32", "Windows paths")
     def test_destructive_inside_workspace_ok(self):
         self.assertEqual(shell_risk(f"Remove-Item {WS}\\list.txt", WS, [])[0], "ok")
         self.assertEqual(shell_risk(f"rm {WS}\\tmp\\a.txt", WS, [])[0], "ok")
 
+    @unittest.skipIf(sys.platform != "win32", "Windows paths")
     def test_git_bash_paths(self):
         self.assertEqual(shell_risk("rm /c/Users/x/Buddy/a.txt", WS, [])[0], "ok")
         self.assertEqual(shell_risk("cp /c/Users/x/Buddy/a.txt /d/Coding/b.txt", WS, [])[0], "ask")
@@ -58,10 +78,12 @@ class ShellRisk(unittest.TestCase):
     def test_never(self):
         self.assertEqual(shell_risk("Set-MpPreference -DisableRealtimeMonitoring $true", WS, [])[0], "never")
 
+    @unittest.skipIf(sys.platform != "win32", "Windows paths")
     def test_write_outside(self):
         self.assertEqual(shell_risk("echo hi > C:\\Windows\\x.txt", WS, [])[0], "ask")
         self.assertEqual(shell_risk(f"echo hi > {WS}\\x.txt", WS, [])[0], "ok")
 
+    @unittest.skipIf(sys.platform != "win32", "Windows paths")
     def test_files(self):
         self.assertEqual(file_risk("Write", WS + "\\a.txt", WS, [])[0], "ok")
         self.assertEqual(file_risk("Edit", "D:\\Coding\\x.py", WS, ["D:\\Coding"])[0], "ok")

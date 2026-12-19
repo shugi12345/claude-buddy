@@ -92,7 +92,7 @@ class SettingsDialog(QDialog):
         # ---------------- screen
         g3 = QGroupBox("Screen")
         f3 = QFormLayout(g3)
-        self.always = QCheckBox("Show Buddy next to the mouse all the time")
+        self.always = QCheckBox("Keep Buddy visible next to the mouse all the time (off = only when needed)")
         self.always.setChecked(s.buddy_always)
         self.snap = QCheckBox("Snap pointers onto the real buttons (more precise)")
         self.snap.setChecked(s.snap_to_ui)

@@ -79,6 +79,8 @@ AppIndicator extension.
 
 - **Talk:** hold **Ctrl+Win**, speak, release. Press it again while Buddy is talking to interrupt.
 - **Type instead:** tap Ctrl+Win quickly (or press Ctrl+Alt+Q) to open the chat window.
+- **Dictate into another app:** "write in Claude Code: …" or "type in the chat: …" types your words there
+  as they are (it doesn't press Enter unless you say "send").
 - **Stop and clear everything:** shake the mouse (stops talking and any task, and clears the drawings, the sketch tab and the guide), or press Esc.
 - **Do it for me:** ask Buddy to *do* something. A pill at the bottom shows what it's doing and the screen
   edge glows orange.

@@ -145,6 +145,8 @@ class Buddy:
         self.pinned = False                    # stays at target until release()
         self.cap_until = 0.0
         self.cap_t0 = 0.0
+        self.keep_visible = lambda: False      # app hook: guide / task running -> stay visible
+        self._return_t0 = 0.0
         self._last = time.monotonic()
         zorder.register(zorder.CURSOR, lambda: self.win)
         zorder.register(zorder.CAPTION, lambda: self.cap)
@@ -155,9 +157,20 @@ class Buddy:
         self.timer.start()
 
     # ------------------------------------------------------------ API
+    NEEDED = ("listening", "transcribing", "thinking")      # states that show the cursor by themselves
+
+    def needed(self) -> bool:
+        """Show the cursor only when it adds something: you're talking, it's thinking, it's pointing at
+        something, or a guide/task is running (or the user chose 'always')."""
+        returning = self._return_t0 and time.monotonic() - self._return_t0 < 0.55
+        return (self.s.buddy_always or self.state in self.NEEDED or self.fly_to is not None
+                or bool(returning) or self.keep_visible())
+
     def set_state(self, st: str):
+        if st == "idle" and not self.s.buddy_always:
+            st = "hidden"                      # idle = not needed = invisible
         self.state = st
-        if st != "hidden" or self.s.buddy_always:
+        if self.needed():
             if not self.win.isVisible():
                 self.pos = QPointF(QCursor.pos()) + OFFSET
                 self.win.show()
@@ -177,6 +190,15 @@ class Buddy:
 
     def wobble(self):
         self.wobble_t0 = time.monotonic()
+
+    def hide_now(self):
+        """Guide/task over: drop the pointer and hide the cursor straight away (unless 'always show')."""
+        self.pinned = False
+        self.fly_to = None
+        self._return_t0 = 0.0
+        self.set_state("idle")
+        if not self.s.buddy_always and not self.keep_visible() and self.win.isVisible():
+            self.win.hide()
 
     def release(self):
         self.pinned = False
@@ -207,6 +229,7 @@ class Buddy:
         """Shake: drop the caption and send the cursor home."""
         self.release()
         self.fly_to = None
+        self._return_t0 = 0.0
         self.hide_caption()
 
     # ------------------------------------------------------------ animation
@@ -233,7 +256,7 @@ class Buddy:
             else:
                 k = 1 - 0.45 ** (dt / 0.016)           # same feel at any frame rate
                 self.pos = self.pos * (1 - k) + mouse * k
-        visible = self.state != "hidden" or self.s.buddy_always or self.fly_to is not None
+        visible = self.needed()
         if visible:
             if not self.win.isVisible():
                 self.win.show()

@@ -183,6 +183,7 @@ class App(QObject):
         # parts
         self.buddy = Buddy(self.s)
         self.overlay = OverlayController()
+        self.overlay.on_bound_visible = self._on_drawings_window
         self.canvas = ExplainCanvas()
         self.canvas.closed.connect(self._canvas_closed)
         self.canvas.replay.connect(self._replay)
@@ -469,24 +470,38 @@ class App(QObject):
         self.buddy.hide_caption()
 
     def _on_shake(self):
-        """Shake the mouse = be quiet now. Stops speech, any answer being written and any task Buddy is
-        doing; diagrams and guide highlights stay so you can still look at them."""
-        talking = self.speech.busy() or (self.session and self.session.busy) or self._hands_running()
-        if not talking:
+        """Shake the mouse = dismiss everything: stops speech, any answer being written and any task Buddy
+        is doing, and clears the drawings, the sketch tab, the guide and the captions."""
+        showing = (self.speech.busy() or (self.session and self.session.busy) or self._hands_running()
+                   or self.overlay.active or self.canvas.isVisible() or self.guide.active
+                   or self.stepbar.isVisible() or self.buddy.cap.isVisible())
+        if not showing:
             return
-        log.info("shake: stopping")
+        log.info("shake: dismissing everything")
         self.speech.stop()
         if self.session and self.session.busy:
             self.session.interrupt()
         if self._hands_running():
             self.hands_stop("shake")
-        if self.canvas.isVisible():
-            self.canvas.show_all()
-            self.canvas.set_caption("")
-            self.canvas.unfocus()
+        self._guide_end(quiet=True)
+        self._clear_visuals()
+        self.buddy.dismiss()
         self.buddy.set_state("idle")
         self.buddy.wobble()
-        self.buddy.caption("🤫 Stopped", 1.2)
+
+    def _on_drawings_window(self, visible: bool):
+        """The window the drawings belong to went behind another program (or came back)."""
+        if not visible:
+            self.buddy.release()
+            self.buddy.hide_caption()
+        elif self.guide.active and self.overlay.items:
+            it = self.overlay.items[-1]
+            if it.snapped:
+                cx, cy = (it.snapped[0] + it.snapped[2]) / 2, (it.snapped[1] + it.snapped[3]) / 2
+            else:
+                cx, cy = it.x, it.y
+            tip = phys_to_logical(cx + self.overlay.dx, cy + self.overlay.dy)
+            self.buddy.fly(QPointF(tip.x() + 6, tip.y() + 6), pin=True)
 
     # ================================================================ hands ("do it for me")
     def _init_hands(self):

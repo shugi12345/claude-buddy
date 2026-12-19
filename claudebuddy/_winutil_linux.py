@@ -250,3 +250,33 @@ def autostart_command() -> str:
         return launcher
     script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "run.pyw")
     return f"{shlex.quote(sys.executable)} {shlex.quote(script)}"
+
+
+# ------------------------------------------------------------------ binding drawings to a window
+def foreground_window() -> int:
+    """X11 window id of the active window; 0 on Wayland (apps can't track other windows there)."""
+    if is_wayland():
+        return 0
+    from . import xwin
+    try:
+        return int(xwin.active_window() or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
+def window_at(x: int, y: int) -> int:
+    return foreground_window()
+
+
+def window_pid(wid: int) -> int:
+    from . import xwin
+    return xwin.window_pid(wid)
+
+
+def window_state(wid: int):
+    from . import xwin
+    return xwin.window_state(wid)
+
+
+def stack_on_top(wids: list) -> None:
+    return None

@@ -180,3 +180,54 @@ def open_path(path: str) -> None:
 def probe_cursor() -> None:
     """Windows always knows where the cursor is."""
     return None
+
+
+# ------------------------------------------------------------------ binding drawings to a window
+_u2 = ctypes.WinDLL("user32", use_last_error=True)
+_u2.GetForegroundWindow.restype = wt.HWND
+_u2.WindowFromPoint.argtypes = [wt.POINT]
+_u2.WindowFromPoint.restype = wt.HWND
+_u2.GetAncestor.argtypes = [wt.HWND, wt.UINT]
+_u2.GetAncestor.restype = wt.HWND
+_u2.IsWindow.argtypes = [wt.HWND]
+_u2.IsIconic.argtypes = [wt.HWND]
+_u2.IsWindowVisible.argtypes = [wt.HWND]
+_u2.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+_u2.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(RECT)]
+_u2.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+GA_ROOT = 2
+
+
+def foreground_window() -> int:
+    return int(_u2.GetForegroundWindow() or 0)
+
+
+def window_at(x: int, y: int) -> int:
+    """Top-level window under a physical screen point (click-through windows are skipped)."""
+    h = _u2.WindowFromPoint(wt.POINT(int(x), int(y)))
+    return int(_u2.GetAncestor(h, GA_ROOT) or 0) if h else 0
+
+
+def window_pid(hwnd: int) -> int:
+    pid = wt.DWORD()
+    _u2.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return pid.value
+
+
+def window_state(hwnd: int):
+    """None if the window is gone, else ((l, t, r, b), minimized)."""
+    if not hwnd or not _u2.IsWindow(hwnd) or not _u2.IsWindowVisible(hwnd):
+        return None
+    r = RECT()
+    _u2.GetWindowRect(hwnd, ctypes.byref(r))
+    return (r.left, r.top, r.right, r.bottom), bool(_u2.IsIconic(hwnd))
+
+
+_HWND_TOPMOST = wt.HWND(-1)
+
+
+def stack_on_top(hwnds: list[int]) -> None:
+    """Put these always-on-top windows at the very top, in order (the last one ends up on top)."""
+    flags = 0x0001 | 0x0002 | 0x0010 | 0x0200      # NOSIZE | NOMOVE | NOACTIVATE | NOOWNERZORDER
+    for h in hwnds:
+        _u2.SetWindowPos(h, _HWND_TOPMOST, 0, 0, 0, 0, flags)

@@ -8,7 +8,7 @@ from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
 
-from . import winutil
+from . import winutil, zorder
 from .plat import phys_scale
 from .plat import IS_WIN
 from .stepbar import CSS
@@ -31,6 +31,7 @@ class DriveBar(QWidget):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
                          | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TranslucentBackground)
+        zorder.register(zorder.BARS, lambda: self)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setStyleSheet(CSS2)
         pill = QFrame(self)
@@ -94,7 +95,7 @@ class DriveBar(QWidget):
         self.adjustSize()
         self.move(g.x() + (g.width() - self.width()) // 2, g.y() + g.height() - self.height() - 18)
         self.show()
-        self.raise_()
+        zorder.request()
         if not self._native:
             winutil.exclude_from_capture(int(self.winId()))
             self._native = True

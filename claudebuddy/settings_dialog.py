@@ -151,7 +151,7 @@ class SettingsDialog(QDialog):
         self.do_mode.setChecked(s.do_mode)
         f5.addRow("", self.do_mode)
         shake = QHBoxLayout()
-        self.shake = QCheckBox("Shake the mouse to make Buddy stop")
+        self.shake = QCheckBox("Shake the mouse to stop Buddy and clear the screen")
         self.shake.setChecked(s.shake_to_stop)
         self.shake_sens = QSpinBox()
         self.shake_sens.setRange(1, 5)

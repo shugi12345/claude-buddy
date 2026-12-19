@@ -79,7 +79,7 @@ AppIndicator extension.
 
 - **Talk:** hold **Ctrl+Win**, speak, release. Press it again while Buddy is talking to interrupt.
 - **Type instead:** tap Ctrl+Win quickly (or press Ctrl+Alt+Q) to open the chat window.
-- **Stop talking:** shake the mouse, or press Esc.
+- **Stop and clear everything:** shake the mouse (stops talking and any task, and clears the drawings, the sketch tab and the guide), or press Esc.
 - **Do it for me:** ask Buddy to *do* something. A pill at the bottom shows what it's doing and the screen
   edge glows orange.
   - **Take over** any time: just move the mouse or type. Buddy pauses; say "continue" (המשך) or press
@@ -94,6 +94,9 @@ AppIndicator extension.
 - **Sketch tab:** drag it by its top bar, resize it from the corner, double-click the top bar (or ⤢) to
   make it big, ↻ to replay, ✕ or Esc to close. It never steals your keyboard, so you can keep working.
   Hold Ctrl+Win to ask a follow-up ("what does etcd do exactly?").
+- **Highlights stay with their window:** pointers and guide highlights belong to the program they're
+  about. Switch to another program and they hide; come back and they return; move the window and they
+  move with it; close it and they're gone.
 - **Guides:** a bar at the top shows the current step, with back, repeat, **Next** (if you did the step in
   a way Buddy didn't notice, such as with a keyboard shortcut) and stop. You can also say "next", "back",
   "repeat" or "stop" (הבא, חזור, שוב, עצור). If you click something other than the highlighted step and

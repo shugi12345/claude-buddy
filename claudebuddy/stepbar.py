@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QWidget
 
-from . import winutil
+from . import winutil, zorder
 from .plat import phys_scale
 
 CSS = """
@@ -32,6 +32,7 @@ class StepBar(QWidget):
         super().__init__(None, Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool
                          | Qt.WindowDoesNotAcceptFocus)
         self.setAttribute(Qt.WA_TranslucentBackground)
+        zorder.register(zorder.BARS, lambda: self)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self.setStyleSheet(CSS)
         pill = QFrame(self)
@@ -75,7 +76,7 @@ class StepBar(QWidget):
         self.adjustSize()
         self.move(g.x() + (g.width() - self.width()) // 2, g.y() + 14)
         self.show()
-        self.raise_()
+        zorder.request()
         if not self._native:
             winutil.exclude_from_capture(int(self.winId()))
             self._native = True

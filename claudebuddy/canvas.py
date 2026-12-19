@@ -1,7 +1,7 @@
 """Explainer "sketch tab": a small floating whiteboard window where the diagram is sketched by hand,
 piece by piece, in sync with speech.
 
-- Opens at the bottom-right of the screen you're on, sized to the diagram; drag it by the top bar,
+- Opens in the middle of the screen you're on, big enough to read, sized to the diagram; drag it by the top bar,
   resize from the bottom-right corner, double-click the top bar (or ⤢) to make it big.
 - Never takes keyboard focus, so you can keep working while it explains.
 - Excluded from screenshots (Buddy never sees its own drawings).
@@ -11,23 +11,24 @@ from __future__ import annotations
 import math
 import time
 
-from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication, QPainter, QPainterPath, QPen,
-                           QTextOption)
+from PySide6.QtCore import QEasingCurve, QPointF, QPropertyAnimation, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication, QLinearGradient, QPainter, QPainterPath,
+                           QPen, QTextOption)
 from PySide6.QtWidgets import QWidget
 
 from . import layout as L
 from . import sketch as S
-from . import winutil
+from . import winutil, zorder
 
 # ------------------------------------------------------------------ look
-PAPER = QColor(251, 248, 241)
-INK = QColor(43, 41, 38)
-INK_SOFT = QColor(92, 86, 80)
+PAPER = QColor(252, 249, 243)
+PAPER2 = QColor(246, 241, 232)
+INK = QColor(40, 38, 35)
+INK_SOFT = QColor(98, 91, 84)
 ACCENT = QColor(232, 89, 12)            # marker used for the "this one" circle
-FILLS = {"primary": QColor(255, 221, 194), "info": QColor(208, 230, 255), "good": QColor(211, 242, 214),
-         "warn": QColor(255, 214, 210), "muted": QColor(236, 232, 226), "": QColor(255, 236, 200)}
-NOTE = QColor(255, 243, 160)
+FILLS = {"primary": QColor(255, 216, 186), "info": QColor(203, 226, 255), "good": QColor(205, 240, 210),
+         "warn": QColor(255, 208, 204), "muted": QColor(234, 230, 223), "": QColor(255, 233, 189)}
+NOTE = QColor(255, 241, 150)
 CHROME = QColor(36, 33, 30)
 
 HAND = ["Ink Free", "Segoe Print", "Comic Neue", "Comic Sans MS", "Comic Relief"]
@@ -42,20 +43,44 @@ def _font(size: float, bold=False, hand=True) -> QFont:
     return f
 
 
-F_LABEL = _font(21, bold=True)
-F_SUB = _font(15)
-F_ICON = QFont("Segoe UI Emoji")
-F_ICON.setPixelSize(20)
-F_GROUP = _font(17, bold=True)
-F_EDGE = _font(15)
-F_NOTE = _font(15)
-F_TITLE = _font(19, bold=True)
-F_CAPTION = _font(14, hand=False)
-F_BTN = _font(15, hand=False)
+F_LABEL = _font(25, bold=True)
+F_SUB = _font(18)
+F_ICON = QFont()
+F_ICON.setFamilies(["Segoe UI Emoji", "Noto Color Emoji", "Apple Color Emoji"])
+F_ICON.setPixelSize(24)
+F_GROUP = _font(20, bold=True)
+F_EDGE = _font(17)
+F_NOTE = _font(18)
+F_TITLE = _font(25, bold=True)
+F_CAPTION = _font(17, hand=False)
+F_BTN = _font(17, hand=False)
 
-SHADOW = 14          # transparent margin around the card for the shadow
-HEADER = 42
-PAD = 22
+SHADOW = 18          # transparent margin around the card for the shadow
+HEADER = 54
+PAD = 30
+RADIUS = 18
+
+
+def ease_out(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return 1 - (1 - t) ** 3
+
+
+def ease_pen(t: float) -> float:
+    """A pen speeds up then slows into the end of a stroke."""
+    t = max(0.0, min(1.0, t))
+    return t * t * (3 - 2 * t)
+
+
+def ease_back(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    c = 1.4
+    return 1 + (c + 1) * (t - 1) ** 3 + c * (t - 1) ** 2
+
+
+def limits(g) -> tuple[float, float]:
+    """The biggest the tab gets by itself on a screen (available geometry)."""
+    return min(g.width() * 0.62, 1500), g.height() * 0.80
 
 
 def _rtl(t: str) -> bool:
@@ -72,7 +97,7 @@ def _opt(text: str, center=True) -> QTextOption:
     return o
 
 
-WRAP_W = 200.0
+WRAP_W = 240.0
 
 
 def measure(node: dict) -> tuple[float, float]:
@@ -81,10 +106,10 @@ def measure(node: dict) -> tuple[float, float]:
     fl, fs = QFontMetricsF(F_LABEL), QFontMetricsF(F_SUB)
     lr = fl.boundingRect(QRectF(0, 0, WRAP_W, 1000), Qt.TextWordWrap, label)
     sr = fs.boundingRect(QRectF(0, 0, WRAP_W, 1000), Qt.TextWordWrap, sub) if sub else QRectF()
-    icon = 30 if node.get("icon") else 0
-    w = max(lr.width() + icon, sr.width()) + 44
-    h = lr.height() + (sr.height() + 2 if sub else 0) + 30
-    return max(124.0, w), max(60.0, h)
+    icon = 36 if node.get("icon") else 0
+    w = max(lr.width() + icon, sr.width()) + 52
+    h = lr.height() + (sr.height() + 4 if sub else 0) + 36
+    return max(150.0, w), max(72.0, h)
 
 
 def _mirror(lay: L.Layout):
@@ -167,6 +192,7 @@ class Sketch:
                     m = path.pointAtPercent(0.5)
                     box = QRectF(m.x() - w / 2, m.y() - h / 2, w, h)
                 self.label_boxes[e.id] = box
+        self.full_ids = {id(v) for sh in self.shapes.values() for k, v in sh.items() if k in ("strokes", "heads")}
 
 
 class ExplainCanvas(QWidget):
@@ -200,9 +226,24 @@ class ExplainCanvas(QWidget):
         self._drag = None
         self._resize = None
         self.timer = QTimer(self)
-        self.timer.setInterval(30)
-        self.timer.timeout.connect(self.update)
+        self.timer.setTimerType(Qt.PreciseTimer)
+        self.timer.setInterval(16)
+        self.timer.timeout.connect(self._tick)
         self._native = False
+        self._paths: dict[int, tuple] = {}      # finished strokes -> cached QPainterPath
+        self._anim = QPropertyAnimation(self, b"geometry", self)
+        self._anim.setDuration(320)
+        self._anim.setEasingCurve(QEasingCurve.OutCubic)
+        self._last_change = time.monotonic()
+        zorder.register(zorder.SKETCH, lambda: self)
+
+    def _tick(self):
+        """Repaint only while something is moving (smooth, and idle when the picture is finished)."""
+        now = time.monotonic()
+        latest = max([self._last_change, self.scene_t, self.focus_t] + list(self.visible.values())
+                     + [t for _n, _t, t in self.notes]) if self.lay else self._last_change
+        if now - latest < 1.6 or self.old or self._anim.state() == QPropertyAnimation.Running:
+            self.update()
 
     # ------------------------------------------------------------ open/close
     def open_on(self, screen):
@@ -210,17 +251,31 @@ class ExplainCanvas(QWidget):
         self.lay, self.sk, self.old = None, None, None
         self.visible, self.notes, self.focus_id, self.caption, self.title = {}, [], "", "", ""
         self.big = False
-        self._place(QRectF(0, 0, 560, 380))
+        self._paths = {}
+        self._anim.stop()
+        self._place(QRectF(0, 0, 760, 520), animate=False)
+        self.setWindowOpacity(0.0)
         self.show()
-        self.raise_()
+        self._fade_in()
+        zorder.request()
         if not self._native:
             winutil.exclude_from_capture(int(self.winId()))
             self._native = True
         self.timer.start()
 
+    def _fade_in(self):
+        self._fade = QPropertyAnimation(self, b"windowOpacity", self)
+        self._fade.setDuration(220)
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(1.0)
+        self._fade.setEasingCurve(QEasingCurve.OutCubic)
+        self._fade.start()
+
     def close_canvas(self):
         if self.isVisible():
+            self._anim.stop()
             self.hide()
+            self.setWindowOpacity(1.0)
             self.timer.stop()
             self.closed.emit()
 
@@ -234,25 +289,33 @@ class ExplainCanvas(QWidget):
         w = self._card().width() - 2 * PAD
         return fm.boundingRect(QRectF(0, 0, w, 400), Qt.TextWordWrap, self.caption).height() + 18
 
-    def _place(self, content: QRectF | None = None):
-        """Size the tab to the diagram (unless the user sized it) and keep it on screen."""
+    def _place(self, content: QRectF | None = None, animate: bool = True):
+        """Size the tab to the diagram (unless the user sized it) and keep it on screen. Size changes
+        glide instead of jumping."""
         scr = self.screen_ or QGuiApplication.primaryScreen()
         g = scr.availableGeometry()
         if self.big:
-            w, h = int(g.width() * 0.8), int(g.height() * 0.82)
+            w, h = int(g.width() * 0.9), int(g.height() * 0.9)
             geo = QRect(g.x() + (g.width() - w) // 2, g.y() + (g.height() - h) // 2, w, h)
         elif self.user_geom is not None:
             geo = QRect(self.user_geom)
         else:
-            cw = content.width() if content else 560
-            ch = content.height() if content else 380
-            s0 = 0.78
-            w = int(min(g.width() * 0.46, 1180, max(520, cw * s0 + 2 * PAD + 2 * SHADOW)))
-            h = int(min(g.height() * 0.66, max(360, ch * s0 + 2 * PAD + HEADER + 70 + 2 * SHADOW)))
-            geo = QRect(g.right() - w - 10, g.bottom() - h - 10, w, h)
+            cw = content.width() if content else 760
+            ch = content.height() if content else 520
+            mw, mh = limits(g)
+            w = int(min(mw, max(720, cw + 2 * PAD + 2 * SHADOW)))
+            h = int(min(mh, max(520, ch + 2 * PAD + HEADER + 90 + 2 * SHADOW)))
+            geo = QRect(g.x() + (g.width() - w) // 2, g.y() + (g.height() - h) // 2, w, h)   # centred
         geo.moveLeft(max(g.left() - SHADOW, min(geo.left(), g.right() - geo.width() + SHADOW)))
         geo.moveTop(max(g.top() - SHADOW, min(geo.top(), g.bottom() - geo.height() + SHADOW)))
-        self.setGeometry(geo)
+        if animate and self.isVisible() and self._drag is None and self._resize is None and geo != self.geometry():
+            self._anim.stop()
+            self._anim.setStartValue(self.geometry())
+            self._anim.setEndValue(geo)
+            self._anim.start()
+        else:
+            self._anim.stop()
+            self.setGeometry(geo)
         self._fit()
 
     def toggle_big(self):
@@ -269,6 +332,7 @@ class ExplainCanvas(QWidget):
         if _rtl(" ".join(texts) + " " + self.title):
             _mirror(self.lay)
         self.sk = Sketch(self.lay)
+        self._paths = {}
         self.visible, self.notes, self.focus_id = {}, [], ""
         self.scene_t = time.monotonic()
         self._place(QRectF(0, 0, self.lay.width, self.lay.height))
@@ -282,7 +346,8 @@ class ExplainCanvas(QWidget):
         alt = L.layout(dict(scene, layout="flow" if kind == "layers" else "layers"), measure)
         scr = self.screen_ or QGuiApplication.primaryScreen()
         g = scr.availableGeometry()
-        mw, mh = min(g.width() * 0.46, 1180) - 2 * PAD - 2 * SHADOW, g.height() * 0.66 - 2 * PAD - HEADER - 70 - 2 * SHADOW
+        mw, mh = limits(g)
+        mw, mh = mw - 2 * PAD - 2 * SHADOW, mh - 2 * PAD - HEADER - 90 - 2 * SHADOW
 
         def score(x):       # how big it can be drawn; wide shapes suit a small tab better
             return min(mw / max(1, x.width), mh / max(1, x.height)) * (1.25 if x.width >= x.height else 1.0)
@@ -323,6 +388,8 @@ class ExplainCanvas(QWidget):
         new = text.strip()
         if new != self.caption:
             self.caption = new
+            self.caption_t = time.monotonic()
+            self._last_change = self.caption_t
             self._fit()
 
     def node_center(self, nid: str) -> QPointF | None:
@@ -345,7 +412,7 @@ class ExplainCanvas(QWidget):
         if not self.lay or self.lay.width <= 0:
             return
         b = self._body()
-        self.scale = max(0.3, min(1.25, b.width() / self.lay.width, b.height() / self.lay.height))
+        self.scale = max(0.3, min(1.6, b.width() / self.lay.width, b.height() / self.lay.height))
         dw, dh = self.lay.width * self.scale, self.lay.height * self.scale
         self.off = QPointF(b.left() + (b.width() - dw) / 2, b.top() + (b.height() - dh) / 2)
 
@@ -357,6 +424,7 @@ class ExplainCanvas(QWidget):
     def resizeEvent(self, e):  # noqa: N802
         super().resizeEvent(e)
         self._fit()
+        self._last_change = time.monotonic()
 
     # ------------------------------------------------------------ input
     def _corner(self, p: QPointF) -> bool:
@@ -374,6 +442,7 @@ class ExplainCanvas(QWidget):
                 elif name == "big":
                     self.toggle_big()
                 return
+        self._anim.stop()
         if self._corner(p):
             self._resize = (e.globalPosition(), self.geometry())
         elif p.y() < SHADOW + HEADER:
@@ -387,7 +456,7 @@ class ExplainCanvas(QWidget):
         if self._resize is not None:
             start, geo = self._resize
             d = e.globalPosition() - start
-            self.resize(max(380, int(geo.width() + d.x())), max(280, int(geo.height() + d.y())))
+            self.resize(max(480, int(geo.width() + d.x())), max(360, int(geo.height() + d.y())))
             return
         hov = next((n for n, r in self.btns.items() if r.contains(p)), "")
         if self._corner(p):
@@ -400,6 +469,7 @@ class ExplainCanvas(QWidget):
             self.setCursor(Qt.ArrowCursor)
         if hov != self.hover:
             self.hover = hov
+            self.update()
 
     def mouseReleaseEvent(self, e):  # noqa: N802
         if self._drag is not None or self._resize is not None:
@@ -419,22 +489,25 @@ class ExplainCanvas(QWidget):
         now = time.monotonic()
         card = self._card()
         # shadow + paper
+        qp.setPen(Qt.NoPen)
         for i in range(SHADOW, 0, -2):
-            qp.setPen(Qt.NoPen)
-            qp.setBrush(QColor(0, 0, 0, int(26 * (1 - i / SHADOW) ** 2)))
-            qp.drawRoundedRect(card.adjusted(-i, -i + 3, i, i + 3), 14 + i, 14 + i)
-        qp.setBrush(PAPER)
-        qp.setPen(QPen(QColor(0, 0, 0, 40), 1))
-        qp.drawRoundedRect(card, 14, 14)
+            qp.setBrush(QColor(0, 0, 0, int(30 * (1 - i / SHADOW) ** 2)))
+            qp.drawRoundedRect(card.adjusted(-i, -i + 5, i, i + 5), RADIUS + i, RADIUS + i)
+        grad = QLinearGradient(card.topLeft(), card.bottomLeft())
+        grad.setColorAt(0, PAPER)
+        grad.setColorAt(1, PAPER2)
+        qp.setBrush(grad)
+        qp.setPen(QPen(QColor(0, 0, 0, 34), 1))
+        qp.drawRoundedRect(card, RADIUS, RADIUS)
         self._draw_dots(qp, card)
         qp.save()
         clip = QPainterPath()
-        clip.addRoundedRect(card, 14, 14)
+        clip.addRoundedRect(card, RADIUS, RADIUS)
         qp.setClipPath(clip)
         if self.old:
             sk, vis, t0, sc, off = self.old
-            a = 1 - (now - t0) / 0.35
-            if a <= 0:
+            a = 1 - ease_out((now - t0) / 0.4)
+            if a <= 0.001:
                 self.old = None
             else:
                 qp.save()
@@ -443,7 +516,7 @@ class ExplainCanvas(QWidget):
                 qp.restore()
         if self.sk:
             qp.save()
-            qp.setOpacity(min(1.0, (now - self.scene_t) / 0.35) if self.old else 1.0)
+            qp.setOpacity(ease_out((now - self.scene_t) / 0.4) if self.old else 1.0)
             self._draw_sketch(qp, self.sk, self.visible, now, self.scale, self.off, self.focus_id)
             qp.restore()
             self._draw_notes(qp, now)
@@ -452,8 +525,8 @@ class ExplainCanvas(QWidget):
         qp.end()
 
     def _draw_dots(self, qp, card):
-        qp.setPen(QPen(QColor(0, 0, 0, 18), 1.6, Qt.SolidLine, Qt.RoundCap))
-        step = 24
+        qp.setPen(QPen(QColor(0, 0, 0, 16), 1.8, Qt.SolidLine, Qt.RoundCap))
+        step = 26
         y = card.top() + HEADER + 12
         while y < card.bottom() - 6:
             x = card.left() + 12
@@ -462,11 +535,17 @@ class ExplainCanvas(QWidget):
                 x += step
             y += step
 
-    @staticmethod
-    def _ink(qp, strokes, pen: QPen):
+    def _ink(self, qp, strokes, pen: QPen):
         qp.setPen(pen)
         qp.setBrush(Qt.NoBrush)
-        qp.drawPath(S.to_path(strokes))
+        c = self._paths.get(id(strokes))
+        if c is not None and c[0] is strokes:
+            qp.drawPath(c[1])
+            return
+        path = S.to_path(strokes)
+        if self.sk is not None and id(strokes) in self.sk.full_ids:
+            self._paths[id(strokes)] = (strokes, path)     # finished shapes are drawn from this cache
+        qp.drawPath(path)
 
     def _draw_sketch(self, qp, sk: Sketch, vis: dict, now, scale, off, focus):
         lay = sk.lay
@@ -475,7 +554,7 @@ class ExplainCanvas(QWidget):
             t = vis.get(i)
             if t is None or now < t:
                 return 0.0
-            return min(1.0, (now - t) / dur)
+            return ease_pen((now - t) / dur)
 
         qp.save()
         qp.translate(off)
@@ -508,7 +587,7 @@ class ExplainCanvas(QWidget):
                 ta = max(ts, td) + 0.35
             if ta is None or now < ta:
                 continue
-            p = min(1.0, (now - ta) / 0.55)
+            p = ease_pen((now - ta) / 0.6)
             faded = dim and focus not in (e.src, e.dst)
             qp.save()
             qp.setOpacity(qp.opacity() * (0.4 if faded else 1.0))
@@ -524,17 +603,27 @@ class ExplainCanvas(QWidget):
                 later.append((e, faded))
         # nodes: fill, pencil outline, then text
         for nid, r in lay.nodes.items():
-            p = prog(nid, 0.55)
+            p = prog(nid, 0.6)
             if p <= 0:
                 continue
             info = lay.info[nid]
             faded = dim and focus != nid
             qp.save()
             qp.setOpacity(qp.opacity() * (0.45 if faded else 1.0))
+            t0 = vis.get(nid, now)
+            pop = 0.94 + 0.06 * ease_back((now - t0) / 0.5)       # a little settle as it lands
+            if pop != 1.0:
+                c = QPointF(r.x + r.w / 2, r.y + r.h / 2)
+                qp.translate(c)
+                qp.scale(pop, pop)
+                qp.translate(-c)
             sh = sk.shapes[nid]
             fill = QColor(FILLS.get(str(info.get("style", "")).lower(), FILLS[""]))
-            fill.setAlpha(int(235 * min(1.0, p * 1.5)))
+            a = min(1.0, p * 1.5)
             qp.setPen(Qt.NoPen)
+            qp.setBrush(QColor(60, 45, 30, int(26 * a)))
+            qp.drawPolygon(sh["fill"].translated(4, 5))           # soft shadow under the card
+            fill.setAlpha(int(240 * a))
             qp.setBrush(fill)
             qp.drawPolygon(sh["fill"])
             self._ink(qp, S.partial(sh["strokes"], p), QPen(INK, 1.9, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
@@ -549,9 +638,9 @@ class ExplainCanvas(QWidget):
                 continue
             qp.save()
             qp.setOpacity(qp.opacity() * (0.45 if faded else 1.0))
-            qp.setPen(Qt.NoPen)
-            qp.setBrush(QColor(PAPER.red(), PAPER.green(), PAPER.blue(), 235))
-            qp.drawRoundedRect(box, 6, 6)
+            qp.setPen(QPen(QColor(0, 0, 0, 28), 1))
+            qp.setBrush(QColor(PAPER.red(), PAPER.green(), PAPER.blue(), 240))
+            qp.drawRoundedRect(box, 8, 8)
             qp.setFont(F_EDGE)
             qp.setPen(INK_SOFT)
             qp.drawText(box, Qt.AlignCenter, e.label)
@@ -560,26 +649,26 @@ class ExplainCanvas(QWidget):
         if focus:
             r = lay.nodes.get(focus) or lay.groups.get(focus)
             if r is not None:
-                p = min(1.0, (now - self.focus_t) / 0.45)
+                p = ease_pen((now - self.focus_t) / 0.5)
                 pad = 12 if focus in lay.nodes else 8
                 loop = S.ellipse(_qr(r).adjusted(-pad, -pad * 0.9, pad, pad * 0.9), focus + "o")
-                pen = QPen(ACCENT, 3.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+                pen = QPen(ACCENT, 3.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
                 self._ink(qp, S.partial(loop, p), pen)
         qp.restore()
 
     def _node_text(self, qp, info, r: L.Rect):
-        inner = QRectF(r.x, r.y, r.w, r.h).adjusted(20, 14, -20, -14)
+        inner = QRectF(r.x, r.y, r.w, r.h).adjusted(24, 16, -24, -16)
         label, sub, icon = str(info.get("label", "")), str(info.get("sub", "") or ""), str(info.get("icon", "") or "")
         fl, fs = QFontMetricsF(F_LABEL), QFontMetricsF(F_SUB)
         lr = fl.boundingRect(QRectF(0, 0, WRAP_W, 1000), Qt.TextWordWrap, label)
         sh = fs.boundingRect(QRectF(0, 0, WRAP_W, 1000), Qt.TextWordWrap, sub).height() + 2 if sub else 0
         y = inner.top() + (inner.height() - lr.height() - sh) / 2
-        x = inner.left() + (inner.width() - lr.width() - (30 if icon else 0)) / 2
+        x = inner.left() + (inner.width() - lr.width() - (36 if icon else 0)) / 2
         if icon:
             qp.setFont(F_ICON)
             qp.setPen(INK)
-            qp.drawText(QRectF(x, y, 28, lr.height()), Qt.AlignCenter, icon)
-            x += 30
+            qp.drawText(QRectF(x, y, 34, lr.height()), Qt.AlignCenter, icon)
+            x += 36
         qp.setFont(F_LABEL)
         qp.setPen(INK)
         qp.drawText(QRectF(x, y, lr.width() + 2, lr.height()), label, _opt(label))
@@ -624,45 +713,59 @@ class ExplainCanvas(QWidget):
 
     def _draw_chrome(self, qp, card: QRectF):
         # top bar: title + buttons
-        qp.setFont(F_TITLE)
-        qp.setPen(INK)
-        btn_w = 34
-        x = card.right() - 10
+        btn = 38
+        x = card.right() - 12
         self.btns = {}
         for name, glyph in (("close", "✕"), ("big", "⤢" if not self.big else "⤡"), ("replay", "↻")):
-            r = QRectF(x - btn_w, card.top() + 6, btn_w, 30)
+            r = QRectF(x - btn, card.top() + (HEADER - btn) / 2 + 2, btn, btn)
             self.btns[name] = r
             if self.hover == name:
                 qp.setPen(Qt.NoPen)
-                qp.setBrush(QColor(0, 0, 0, 22))
-                qp.drawRoundedRect(r, 8, 8)
+                qp.setBrush(QColor(232, 89, 12, 40) if name == "close" else QColor(0, 0, 0, 20))
+                qp.drawEllipse(r)
             qp.setFont(F_BTN)
             qp.setPen(INK_SOFT)
             qp.drawText(r, Qt.AlignCenter, glyph)
-            x -= btn_w + 2
+            x -= btn + 4
+        # a small marker dot before the title
+        qp.setPen(Qt.NoPen)
+        qp.setBrush(ACCENT)
+        qp.drawEllipse(QPointF(card.left() + 26, card.top() + HEADER / 2 + 2), 6, 6)
         title = self.title or "Explaining…"
         qp.setFont(F_TITLE)
         qp.setPen(INK)
-        tr = QRectF(card.left() + 18, card.top() + 4, x - card.left() - 26, HEADER - 6)
+        tr = QRectF(card.left() + 42, card.top() + 4, x - card.left() - 50, HEADER - 4)
         fm = QFontMetricsF(F_TITLE)
         qp.drawText(tr, Qt.AlignVCenter | (Qt.AlignRight if _rtl(title) else Qt.AlignLeft),
                     fm.elidedText(title, Qt.ElideRight, tr.width()))
         # pencil underline below the header
         qp.save()
-        under = S.line(QPointF(card.left() + 16, card.top() + HEADER), QPointF(card.right() - 16, card.top() + HEADER),
-                       "header", rough=0.8, double=False)
-        self._ink(qp, under, QPen(QColor(0, 0, 0, 45), 1.3, Qt.SolidLine, Qt.RoundCap))
+        key = (round(card.width()), round(card.height()))
+        if getattr(self, "_under_key", None) != key:
+            self._under_key = key
+            self._under = S.to_path(S.line(QPointF(card.left() + 18, card.top() + HEADER),
+                                           QPointF(card.right() - 18, card.top() + HEADER),
+                                           "header", rough=0.8, double=False))
+        qp.setPen(QPen(QColor(0, 0, 0, 40), 1.4, Qt.SolidLine, Qt.RoundCap))
+        qp.setBrush(Qt.NoBrush)
+        qp.drawPath(self._under)
         qp.restore()
         # caption (what Buddy is saying)
         if self.caption:
             ch = self._caption_h()
-            box = QRectF(card.left() + 12, card.bottom() - ch - 8, card.width() - 24, ch)
+            box = QRectF(card.left() + 14, card.bottom() - ch - 10, card.width() - 28, ch)
+            a = ease_out((time.monotonic() - getattr(self, "caption_t", 0)) / 0.25)
+            qp.save()
+            qp.setOpacity(0.35 + 0.65 * a)
             qp.setPen(Qt.NoPen)
             qp.setBrush(CHROME)
-            qp.drawRoundedRect(box, 10, 10)
+            qp.drawRoundedRect(box, 12, 12)
+            qp.setBrush(ACCENT)
+            qp.drawRoundedRect(QRectF(box.left() + 8, box.top() + 9, 4, box.height() - 18), 2, 2)
             qp.setFont(F_CAPTION)
-            qp.setPen(QColor(246, 241, 236))
-            qp.drawText(box.adjusted(PAD - 12, 9, -(PAD - 12), -9), self.caption, _opt(self.caption))
+            qp.setPen(QColor(248, 243, 238))
+            qp.drawText(box.adjusted(PAD - 6, 9 + (1 - a) * 4, -(PAD - 10), -9), self.caption, _opt(self.caption))
+            qp.restore()
         # resize grip
         qp.setPen(QPen(QColor(0, 0, 0, 60), 1.4, Qt.SolidLine, Qt.RoundCap))
         for d in (6, 11):

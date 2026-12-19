@@ -260,3 +260,18 @@ def _atspi_windows(limit: int) -> list:
         if len(res) >= limit:
             break
     return res
+
+
+def window_state(wid):
+    """None if the X11 window is gone, else ((l, t, r, b), minimized)."""
+    d = _d()
+    if d is None or not isinstance(wid, int) or not wid:
+        return None
+    try:
+        w = _wobj(d, wid)
+        w.get_geometry()
+    except Exception:  # noqa: BLE001
+        return None
+    st = _prop(d, w, "_NET_WM_STATE")
+    hidden = st is not None and _atom(d, "_NET_WM_STATE_HIDDEN") in list(st)
+    return window_rect(wid), hidden

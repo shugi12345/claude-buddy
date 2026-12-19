@@ -9,7 +9,7 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QCursor, QFont, QFontMetricsF, QGuiApplication, QPainter, QPen, QPolygonF, QTextOption
 from PySide6.QtWidgets import QWidget
 
-from . import winutil
+from . import winutil, zorder
 
 ACCENT = QColor(217, 119, 87)
 SIZE = 64
@@ -144,7 +144,12 @@ class Buddy:
         self.hold_until = 0.0                  # stay at the target until this time (0 = until released)
         self.pinned = False                    # stays at target until release()
         self.cap_until = 0.0
+        self.cap_t0 = 0.0
+        self._last = time.monotonic()
+        zorder.register(zorder.CURSOR, lambda: self.win)
+        zorder.register(zorder.CAPTION, lambda: self.cap)
         self.timer = QTimer()
+        self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.setInterval(16)
         self.timer.timeout.connect(self._tick)
         self.timer.start()
@@ -156,7 +161,7 @@ class Buddy:
             if not self.win.isVisible():
                 self.pos = QPointF(QCursor.pos()) + OFFSET
                 self.win.show()
-            self.win.raise_()
+            zorder.request()
 
     def fly(self, target: QPointF, pin: bool = False, hold: float = 2.5, fast: bool = False):
         self.fly_from = QPointF(self.pos)
@@ -168,7 +173,7 @@ class Buddy:
         self.hold_until = 0 if pin else time.monotonic() + self.fly_dur + hold
         if not self.win.isVisible():
             self.win.show()
-        self.win.raise_()
+        zorder.request()
 
     def wobble(self):
         self.wobble_t0 = time.monotonic()
@@ -180,26 +185,35 @@ class Buddy:
     def caption(self, text: str, secs: float | None = None):
         if not self.s.captions or not text.strip():
             return
+        new = not self.cap.isVisible() or self.cap.opacity < 0.5
         self.cap.set_text(text)
-        self.cap.opacity = 1.0
+        if new:
+            self.cap.opacity = 0.0             # fades in
+            self.cap_t0 = time.monotonic()
         self.cap_until = time.monotonic() + (secs if secs else 3.0 + len(text) * 0.06)
+        self._place_caption()
         if not self.cap.isVisible():
             self.cap.show()
-        self.cap.raise_()
+        zorder.request()
 
     def hide_caption(self):
         self.cap.hide()
         self.cap.text = ""
 
     def raise_all(self):
-        if self.win.isVisible():
-            self.win.raise_()
-        if self.cap.isVisible():
-            self.cap.raise_()
+        zorder.request()
+
+    def dismiss(self):
+        """Shake: drop the caption and send the cursor home."""
+        self.release()
+        self.fly_to = None
+        self.hide_caption()
 
     # ------------------------------------------------------------ animation
     def _tick(self):
         now = time.monotonic()
+        dt = min(0.1, max(0.001, now - self._last))
+        self._last = now
         mouse = QPointF(QCursor.pos()) + OFFSET
         if self.fly_to is not None:
             k = min(1.0, (now - self.fly_t0) / self.fly_dur)
@@ -217,7 +231,8 @@ class Buddy:
                 k = (now - r0) / 0.5
                 self.pos = self.fly_from * (1 - k) + mouse * k
             else:
-                self.pos = self.pos * 0.55 + mouse * 0.45
+                k = 1 - 0.45 ** (dt / 0.016)           # same feel at any frame rate
+                self.pos = self.pos * (1 - k) + mouse * k
         visible = self.state != "hidden" or self.s.buddy_always or self.fly_to is not None
         if visible:
             if not self.win.isVisible():
@@ -232,11 +247,14 @@ class Buddy:
             self.win.hide()
         if self.cap.isVisible():
             if now > self.cap_until:
-                self.cap.opacity -= 0.08
+                self.cap.opacity -= dt / 0.25
                 if self.cap.opacity <= 0:
                     self.hide_caption()
                 else:
                     self.cap.update()
+            elif self.cap.opacity < 1:
+                self.cap.opacity = min(1.0, self.cap.opacity + dt / 0.15)
+                self.cap.update()
             self._place_caption()
 
     def _place_caption(self):

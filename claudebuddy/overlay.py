@@ -2,7 +2,9 @@
 plus the drag-a-rectangle region picker."""
 from __future__ import annotations
 
+import logging
 import math
+import os
 import time
 from dataclasses import dataclass
 
@@ -11,8 +13,10 @@ from PySide6.QtGui import (QColor, QFont, QFontMetricsF, QGuiApplication, QPaint
                            QPolygonF)
 from PySide6.QtWidgets import QWidget
 
-from . import winutil
+from . import winutil, zorder
 from .plat import IS_MAC, phys_scale
+
+log = logging.getLogger(__name__)
 
 ACCENT = QColor(217, 119, 87)       # Claude orange
 ACCENT2 = QColor(255, 196, 120)
@@ -85,11 +89,23 @@ class OverlayController:
         self.expires_at = 0.0
         self.fade_start = 0.0
         self.timer = QTimer()
+        self.timer.setTimerType(Qt.PreciseTimer)
         self.timer.setInterval(16)
         self.timer.timeout.connect(self._tick)
         self.on_cleared = None
+        self.on_bound_visible = None       # callback(bool): the drawings' window was left / came back
+        # Drawings belong to the window they're about: hidden while another program is in front,
+        # back when it returns, moved along when it moves, gone when it closes.
+        self.anchor = 0
+        self.anchor_rect: tuple | None = None
+        self.dx = self.dy = 0.0
+        self.bound_vis = 1.0               # 0..1, fades when the window isn't in front
+        self.bound_on = True
+        self._last_check = 0.0
+        self._last_tick = 0.0
         QGuiApplication.instance().screenAdded.connect(lambda *_: self._rebuild())
         QGuiApplication.instance().screenRemoved.connect(lambda *_: self._rebuild())
+        zorder.register(zorder.DRAWINGS, lambda: list(self.windows.values()))
 
     def _rebuild(self):
         for w in self.windows.values():
@@ -108,11 +124,66 @@ class OverlayController:
             if not w.isVisible():
                 w.show()
                 w.apply_native()
-            w.raise_()
+        zorder.request()
 
-    def show_items(self, items: list[Item], seconds: int, animate: bool, start_phys: tuple[float, float]):
+    # ------------------------------------------------------------ binding to a window
+    def _bind(self, items: list[Item], anchor: int | None):
+        """Remember which window these drawings are about (the one under them, else the active one)."""
+        if anchor is None:
+            anchor = 0
+            try:
+                own = os.getpid()
+                if items:
+                    ax, ay = _anchor(items[0])
+                    h = winutil.window_at(int(ax), int(ay))
+                    if h and winutil.window_pid(h) != own:
+                        anchor = h
+                if not anchor:
+                    h = winutil.foreground_window()
+                    if h and winutil.window_pid(h) != own:
+                        anchor = h
+            except Exception as e:  # noqa: BLE001
+                log.debug("bind failed: %s", e)
+        if anchor != self.anchor:
+            self.bound_vis = 1.0
+        self.anchor = anchor
+        self.dx = self.dy = 0.0
+        st = winutil.window_state(anchor) if anchor else None
+        self.anchor_rect = st[0] if st else None
+        if not st:
+            self.anchor = 0
+
+    def _check_bound(self):
+        """Is the drawings' window in front? Updates the move offset; clears if the window closed."""
+        if not self.anchor or not self.bound_on:
+            return True
+        st = winutil.window_state(self.anchor)
+        if st is None:
+            log.info("drawings' window closed: clearing")
+            self.clear()
+            return None
+        rect, minimized = st
+        if self.anchor_rect:
+            self.dx, self.dy = rect[0] - self.anchor_rect[0], rect[1] - self.anchor_rect[1]
+        if minimized:
+            return False
+        fg = winutil.foreground_window()
+        if not fg or fg == self.anchor:
+            return True
+        try:
+            pid = winutil.window_pid(fg)
+        except Exception:  # noqa: BLE001
+            return True
+        if pid == os.getpid():
+            return getattr(self, "_bound_target", 1.0) > 0.5   # Buddy's own windows don't change anything
+        return pid == winutil.window_pid(self.anchor) and _owned_by(fg, self.anchor)
+
+    def show_items(self, items: list[Item], seconds: int, animate: bool, start_phys: tuple[float, float],
+                   anchor: int | None = None):
         self.items = items
         now = time.monotonic()
+        self._bind(items, anchor)
+        self._last_check = now
         self._flight = []
         if animate and items:
             pos = QPointF(*start_phys)
@@ -138,6 +209,10 @@ class OverlayController:
     def clear(self):
         had = bool(self.items)
         self.items = []
+        self.anchor = 0
+        self.bound_vis = 1.0
+        self._bound_target = 1.0
+        self.dx = self.dy = 0.0
         self.buddy = None
         self._flight = []
         self.timer.stop()
@@ -151,12 +226,32 @@ class OverlayController:
         return bool(self.items)
 
     def opacity(self) -> float:
+        a = self.bound_vis
         if self.fade_start:
-            return max(0.0, 1 - (time.monotonic() - self.fade_start) / 0.6)
-        return 1.0
+            a *= max(0.0, 1 - (time.monotonic() - self.fade_start) / 0.6)
+        return a
 
     def _tick(self):
         now = time.monotonic()
+        dt = min(0.1, now - self._last_tick) if self._last_tick else 0.016
+        self._last_tick = now
+        if self.anchor and now - self._last_check >= 0.1:
+            self._last_check = now
+            ok = self._check_bound()
+            if ok is None:
+                return
+            want = 1.0 if ok else 0.0
+            was = getattr(self, "_bound_target", 1.0) > 0.5
+            self._bound_target = want
+            if (want > 0.5) != was and self.on_bound_visible:
+                self.on_bound_visible(want > 0.5)
+        target = getattr(self, "_bound_target", 1.0)
+        if self.bound_vis != target:
+            step = dt / 0.15
+            self.bound_vis = min(target, self.bound_vis + step) if target > self.bound_vis \
+                else max(target, self.bound_vis - step)
+        if self.bound_vis <= 0 and self.expires_at:
+            self.expires_at += dt            # the clock doesn't run while you're in another program
         if self._flight:
             for (t0, a, b, dur, label) in self._flight:
                 if now < t0:
@@ -175,8 +270,28 @@ class OverlayController:
             return
         for w in self.windows.values():
             w.update()
-            if int(now * 2) % 6 == 0:
-                w.raise_()     # stay above other always-on-top windows
+
+
+def _owned_by(win: int, owner: int) -> bool:
+    """A dialog/popup of the anchored window (Windows); other OSes: same app counts."""
+    try:
+        import sys
+        if sys.platform != "win32":
+            return True
+        import ctypes
+        u = ctypes.WinDLL("user32")
+        u.GetWindow.restype = ctypes.c_void_p
+        u.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        h = win
+        for _ in range(4):
+            h = u.GetWindow(h, 4) or 0        # GW_OWNER
+            if not h:
+                return False
+            if int(h) == int(owner):
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
 
 
 def _anchor(it: Item) -> tuple[float, float]:
@@ -213,10 +328,12 @@ class OverlayWindow(QWidget):
         winutil.exclude_from_capture(hwnd)
 
     def p(self, x: float, y: float) -> QPointF:
-        return QPointF((x - self.phys[0]) / self.dpr, (y - self.phys[1]) / self.dpr)
+        return QPointF((x + self.ctl.dx - self.phys[0]) / self.dpr, (y + self.ctl.dy - self.phys[1]) / self.dpr)
 
     def paintEvent(self, _ev):  # noqa: N802
         if not self.ctl.items and not self.ctl.buddy:
+            return
+        if self.ctl.opacity() <= 0.001:
             return
         qp = QPainter(self)
         qp.setRenderHint(QPainter.Antialiasing)

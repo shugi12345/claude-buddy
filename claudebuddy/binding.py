@@ -82,13 +82,9 @@ def owned_by(win: int, owner: int) -> bool:
     if sys.platform != "win32":
         return True
     try:
-        import ctypes
-        u = ctypes.WinDLL("user32")
-        u.GetWindow.restype = ctypes.c_void_p
-        u.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint]
         h = win
         for _ in range(4):
-            h = u.GetWindow(h, 4) or 0        # GW_OWNER
+            h = winutil.window_owner(h)
             if not h:
                 return False
             if int(h) == int(owner):

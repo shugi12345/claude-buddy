@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import sys
 import threading
 
 import sounddevice as sd
@@ -16,9 +17,25 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 log = logging.getLogger(__name__)
 
-_lock = threading.RLock()
+_lock = threading.Condition(threading.RLock())
 _active = 0                 # open PortAudio streams
 _dirty = False
+_com = None                 # Windows: keeps COM usable from every thread
+
+
+def ensure_com() -> None:
+    """Opening a WASAPI device needs COM on the calling thread, and plain Python threads don't have it (the open
+    then fails with an unrelated-looking error). One process-wide multithreaded apartment serves them all."""
+    global _com
+    if _com is not None or sys.platform != "win32":
+        return
+    import ctypes
+    cookie = ctypes.c_void_p()
+    try:
+        ctypes.windll.ole32.CoIncrementMTAUsage(ctypes.byref(cookie))
+    except Exception as e:  # noqa: BLE001
+        log.debug("CoIncrementMTAUsage failed: %s", e)
+    _com = cookie
 
 
 def mark_dirty() -> None:
@@ -26,12 +43,18 @@ def mark_dirty() -> None:
     _dirty = True
 
 
-def refresh(force: bool = False) -> bool:
-    """Restart PortAudio if the device list changed (or force) and nothing is using it. True if restarted."""
+def refresh(force: bool = False, wait: float = 0.0) -> bool:
+    """Restart PortAudio if the device list changed (or force) and nothing is using it. True if restarted.
+    wait: seconds to let other streams finish first (a voice that was just interrupted)."""
     global _dirty
     with _lock:
-        if not (_dirty or force) or _active:
+        if not (_dirty or force):
             return False
+        if _active and wait > 0:
+            _lock.wait_for(lambda: not _active, wait)
+        if _active:
+            return False
+        ensure_com()
         try:
             sd._terminate()
             sd._initialize()
@@ -53,12 +76,13 @@ def _default_name(kind: int) -> str:
         return "-"
 
 
-def stream_opened() -> None:
+def stream_opened(wait: float = 0.0) -> None:
     """Call right before opening a stream (reloads first if devices changed)."""
     global _active
+    ensure_com()
     with _lock:
-        if _dirty and not _active:
-            refresh()
+        if _dirty:
+            refresh(wait=wait)
         _active += 1
 
 
@@ -66,6 +90,7 @@ def stream_closed() -> None:
     global _active
     with _lock:
         _active = max(0, _active - 1)
+        _lock.notify_all()
 
 
 @contextlib.contextmanager
@@ -80,11 +105,20 @@ def using():
 class DeviceWatcher(QObject):
     """Emits changed(kind, default_name) when the inputs ('mic') or outputs ('speaker') change."""
     changed = Signal(str, str)
+    _reloaded = Signal()                # worker -> GUI thread
+    SETTLE_MS = 150                     # one headset gives several notifications in a row
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.md = None
         self._last = {"mic": "", "speaker": ""}
+        self._kinds: set[str] = set()   # changed since the last reload
+        self._busy = False
+        self._reloaded.connect(self._on_reloaded)
+        self._soon = QTimer(self)
+        self._soon.setSingleShot(True)
+        self._soon.setInterval(self.SETTLE_MS)
+        self._soon.timeout.connect(self._reload)
         try:
             from PySide6.QtMultimedia import QMediaDevices
             self.md = QMediaDevices(self)
@@ -107,13 +141,32 @@ class DeviceWatcher(QObject):
         return d.description() if not d.isNull() else ""
 
     def _on_change(self, kind: str):
-        mark_dirty()
+        mark_dirty()                    # a hold-to-talk before the reload does it itself
+        self._kinds.add(kind)
+        self._soon.start()
+
+    def _reload(self):
+        """Restart PortAudio on a worker thread (it takes 25-40 ms, too long for smooth animation)."""
+        if self._busy:
+            self._soon.start()
+            return
+        self._busy = True
+        threading.Thread(target=self._reload_worker, daemon=True).start()
+
+    def _reload_worker(self):
         refresh()
-        name = self._default(kind)
-        log.info("%s devices changed (default now %r)", kind, name)
-        if name != self._last[kind]:
-            self._last[kind] = name
-            self.changed.emit(kind, name)
+        with contextlib.suppress(RuntimeError):         # Buddy is closing
+            self._reloaded.emit()
+
+    def _on_reloaded(self):
+        self._busy = False
+        kinds, self._kinds = self._kinds, set()
+        for kind in sorted(kinds):
+            name = self._default(kind)
+            log.info("%s devices changed (default now %r)", kind, name)
+            if name != self._last[kind]:
+                self._last[kind] = name
+                self.changed.emit(kind, name)
 
     def _tick(self):
         if self.md is None:
@@ -122,4 +175,5 @@ class DeviceWatcher(QObject):
             for kind in ("mic", "speaker"):
                 if self._default(kind) != self._last[kind]:
                     self._on_change(kind)
-        refresh()
+        if _dirty and not _active and not self._soon.isActive():
+            self._reload()

@@ -1,6 +1,6 @@
 ; Claude Buddy - Windows installer (Inno Setup 6). Build: installer\build.cmd
 #define AppName "Claude Buddy"
-#define AppVersion "1.1.0"
+#define AppVersion "1.2.0"
 #define AppPublisher "shugi12345"
 #define AppURL "https://github.com/shugi12345/claude-buddy"
 

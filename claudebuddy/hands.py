@@ -67,6 +67,8 @@ class Hands(QObject):
     failed = Signal(str, str)
     usage = Signal(dict)
     rate_limit = Signal(dict)
+    stalled = Signal(float)                # see ClaudeSession
+    retrying = Signal(int, str)
 
     def __init__(self, settings, claude_path: str, mock: bool = False):
         super().__init__()
@@ -81,6 +83,9 @@ class Hands(QObject):
         self.task_tokens = 0
         self.t0 = 0.0
         self._text = []
+        self._run = 0                      # which task we're on: a late timer of an old one must not end a new one
+        self._tells: list[str] = []        # said by the user while the agent was being interrupted
+        self.simple_spare: ClaudeSession | None = None
         self._pending_confirm = None       # callable(bool)
         self._pending_question = None      # holder dict
         self.allowed_dirs = [d.strip() for d in (settings.allowed_folders or "").splitlines() if d.strip()]
@@ -131,20 +136,25 @@ class Hands(QObject):
         s.permission.connect(self._on_permission)
         s.usage.connect(self._on_usage)
         s.rate_limit.connect(self.rate_limit.emit)
+        s.stalled.connect(self.stalled.emit)
+        s.retrying.connect(self.retrying.emit)
         return s
 
     def reconfigure(self):
         """Settings changed: rebuild the tool server config and drop the pre-started session."""
         self.allowed_dirs = [d.strip() for d in (self.s.allowed_folders or "").splitlines() if d.strip()]
         self._mcp_file = self._write_mcp_config()
+        self._drop_simple_spare()
         if self.spare:
             self.spare.close()
             self.spare = None
-        QTimer.singleShot(1000, self.prewarm)
+        QTimer.singleShot(0, self.prewarm)
 
     def prewarm(self):
         """Start a spare session in the background so the next task starts ~1-2 s faster."""
-        if self.mock or not self.claude_path or self.spare is not None or not self.s.do_mode:
+        if self.mock or not self.claude_path or not self.s.do_mode:
+            return
+        if self.spare is not None and self.spare.proc and self.spare.proc.poll() is None:
             return
         try:
             self.spare = self._new_session(self.s.hands_model)
@@ -152,6 +162,34 @@ class Hands(QObject):
         except Exception as e:  # noqa: BLE001
             log.warning("prewarm failed: %s", e)
             self.spare = None
+
+    def prepare(self, simple: bool = False):
+        """A task is about to start (the brain is still talking): have its session ready."""
+        if not simple:
+            self.prewarm()
+        elif self.simple_spare is None and self.claude_path and self.s.do_mode and not self.mock and not self.active:
+            try:
+                self.simple_spare = s = self._new_session(self.s.hands_simple_model, True)
+                s.start()
+                QTimer.singleShot(60000, lambda: self.simple_spare is s and self._drop_simple_spare())
+            except Exception as e:  # noqa: BLE001
+                log.warning("prepare failed: %s", e)
+                self.simple_spare = None
+
+    def _drop_simple_spare(self):
+        s, self.simple_spare = self.simple_spare, None
+        if s:
+            s.close()
+
+    def _take_session(self, model: str, simple: bool) -> ClaudeSession:
+        spare = self.simple_spare if simple else self.spare
+        if spare is None or spare.model != model or not spare.proc or spare.proc.poll() is not None:
+            return self._new_session(model, simple)     # (an unsuitable spare stays for the next task)
+        if simple:
+            self.simple_spare = None
+        else:
+            self.spare = None
+        return spare
 
     # ------------------------------------------------------------------ task lifecycle
     @property
@@ -163,13 +201,11 @@ class Hands(QObject):
             self.tell(task)
             return
         model = self.s.hands_simple_model if simple else self.s.hands_model
-        if not simple and self.spare is not None and self.spare.model == model and self.spare.proc and \
-                self.spare.proc.poll() is None:
-            self.session, self.spare = self.spare, None
-        else:
-            if self.spare is not None and self.spare.model != model:
-                pass        # keep the spare for the next (normal) task
-            self.session = self._new_session(model, simple)
+        if self.session:                   # the last task is still winding down
+            self.session.close()
+        self.session = self._take_session(model, simple)
+        self._run += 1
+        self._tells = []
         self.task = task
         self.tool_count = 0
         self.task_tokens = 0
@@ -190,8 +226,8 @@ class Hands(QObject):
         self._set_state("run")
         msg = f"The user says: {text}"
         if self.session.busy:
+            self._tells.append(msg)        # goes out as soon as the agent has stopped (_on_finished)
             self.session.interrupt()
-            QTimer.singleShot(600, lambda: self.session and self.session.send_text(msg))
         else:
             self.session.send_text(msg)
 
@@ -215,11 +251,17 @@ class Hands(QObject):
         log.info("hands stop (%s)", why)
         self._set_state("stop")
         self._answer_pending(False)
-        if self.session and self.session.busy:
+        self._tells = []
+        run, busy = self._run, bool(self.session and self.session.busy)
+        # normally over within milliseconds: _on_finished ends it once the agent has stopped
+        QTimer.singleShot(2000 if busy else 0, lambda: self._end("", run))
+        if busy:
             self.session.interrupt()
-        QTimer.singleShot(1500, self._end)
 
-    def _end(self, summary: str = ""):
+    def _end(self, summary: str = "", run: int | None = None):
+        if run is not None and run != self._run:
+            return                          # that task is long over
+        self._run += 1
         s, self.session = self.session, None
         if s:
             s.close()
@@ -227,7 +269,7 @@ class Hands(QObject):
         self._set_state("idle")
         if prev != "idle":
             self.finished.emit(summary)
-        QTimer.singleShot(1500, self.prewarm)
+        QTimer.singleShot(200, self.prewarm)
 
     def _set_state(self, st: str):
         self.state = st
@@ -268,6 +310,10 @@ class Hands(QObject):
 
     def _on_finished(self, full: str, info: dict):
         self.turn_finished.emit()
+        if self._tells and self.active and self.session:
+            msg, self._tells = "\n".join(self._tells), []
+            self.session.send_text(msg)
+            return
         if self.state == "paused":
             return                          # waiting for "continue"
         if self.state in ("run", "confirm"):
@@ -278,12 +324,17 @@ class Hands(QObject):
                                        "tokens": self.task_tokens})
             self._set_state("done")
             self.status.emit("Done")
-            QTimer.singleShot(1800, lambda: self._end(full.strip()))
+            run = self._run
+            QTimer.singleShot(1800, lambda: self._end(full.strip(), run))
+            QTimer.singleShot(200, self.prewarm)
         elif self.state == "stop":
             self._end("")
 
     def _on_failed(self, kind: str, msg: str):
         log.warning("hands failed: %s %s", kind, msg)
+        if self.state == "stop":            # the user already stopped it: nothing to report
+            self._end("")
+            return
         self.failed.emit(kind, msg)
         self._end("")
 
@@ -405,7 +456,7 @@ class Hands(QObject):
             log.warning("pipe serve error: %s", e)
 
     def close(self):
-        for s in (self.session, self.spare):
+        for s in (self.session, self.spare, self.simple_spare):
             if s:
                 s.close()
         try:

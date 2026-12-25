@@ -215,16 +215,27 @@ def merge_speech(events: list) -> list:
 
 # ---------------------------------------------------------------- sentence chunking for TTS
 _SENT_END = re.compile(r"([.!?…;:]+[\"')\]]*)(\s+)|(\n+)")
+# The online voice computes a whole chunk before it sends any sound, so a long first sentence is spoken from its
+# first clause: at punctuation, or (no punctuation around) before a word that starts a new clause.
+_CLAUSE = re.compile(r"[,،]\s+|\s[-–—]\s+|—")
+_CONJ = re.compile(r"\s+(?=(?:and|but|because|so|which|where|when|while|then|if|unless|"
+                   r"אבל|כי|כדי|ואז|כאשר|כש\w+|אם|וגם|אלא)\s)", re.I)
+CLAUSE_MIN, CLAUSE_MAX = 18, 70     # where a first clause may end
+CLAUSE_REST = 20                    # don't leave just a word or two of the sentence for the next chunk
+CONJ_AFTER = 95                     # sentences longer than this may also break before a conjunction
 
 
 class SentenceChunker:
-    """Turns streamed text into speakable chunks. First chunk ASAP, later ones >= min_len chars."""
+    """Turns streamed text into speakable chunks. First chunk ASAP, the second soon after it (there is only a
+    short first chunk to hide its synthesis behind), later ones >= min_len chars."""
 
     def __init__(self, min_len: int = 60, max_len: int = 220):
         self.buf = ""
         self.min_len = min_len
         self.max_len = max_len
         self.first = True
+        self.count = 0
+        self.soft = False       # first chunk was cut before a conjunction: read it as "to be continued"
 
     def feed(self, text: str) -> list[str]:
         self.buf += text
@@ -237,17 +248,19 @@ class SentenceChunker:
             if piece.strip():
                 out.append(piece.strip())
                 self.first = False
+                self.count += 1
         return out
 
     def flush(self) -> list[str]:
         piece, self.buf = self.buf.strip(), ""
         if piece:
             self.first = False
+            self.count += 1
             return [piece]
         return []
 
     def _find_cut(self):
-        need = 1 if self.first else self.min_len
+        need = 1 if self.first else min(self.min_len, 30) if self.count == 1 else self.min_len
         best = None
         for m in _SENT_END.finditer(self.buf):
             end = m.end()
@@ -259,8 +272,30 @@ class SentenceChunker:
                     continue   # tiny line: merge with following text
                 best = end
                 break
+        if self.first:
+            clause = self._first_clause(best)
+            if clause is not None:
+                return clause
         if best is None and len(self.buf) > self.max_len:
             # very long run-on: cut at a comma or space
             k = max(self.buf.rfind(", ", 0, self.max_len), self.buf.rfind(" ", 0, self.max_len))
             best = k + 1 if k > 20 else self.max_len
         return best
+
+    def _first_clause(self, sent_end: int | None):
+        """Where to cut a long first sentence, or None. Only looks at text up to the cut + CLAUSE_REST, so the
+        answer doesn't depend on how the text was split while streaming."""
+        buf, limit = self.buf, len(self.buf) if sent_end is None else sent_end
+        for m in _CLAUSE.finditer(buf, 0, limit):
+            if m.end() > CLAUSE_MAX:
+                break
+            if m.end() >= CLAUSE_MIN and limit - m.end() > CLAUSE_REST:
+                return m.end()
+        if limit > CONJ_AFTER:
+            for m in _CONJ.finditer(buf, 0, limit):
+                if m.start() > CLAUSE_MAX:
+                    break
+                if m.start() >= CLAUSE_MIN + 6:
+                    self.soft = True
+                    return m.end()
+        return None

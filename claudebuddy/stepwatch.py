@@ -5,13 +5,18 @@ Outputs: "hit" (step done -> hide its highlight, wait for the screen to settle, 
 "off" (clicked something else -> wait for settle, then re-plan only if the screen changed),
 "nudge" (idle for a while), "expire" (give up quietly).
 Plus Settler: decides when the screen stopped changing, from small frame diffs.
+AsyncFrames grabs those frames off the GUI thread.
 """
 from __future__ import annotations
 
+import sys
+import threading
 import time
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-import numpy as np
+if TYPE_CHECKING:
+    import numpy as np          # imported when first needed: buddy-pc must start fast
 
 NUDGE_AFTER = 180.0
 EXPIRE_AFTER = 600.0
@@ -180,10 +185,12 @@ class StepWatch:
 
 
 class Settler:
-    """Screen settled = 2 consecutive small frames differing < threshold, after min_s; give up at max_s."""
+    """Screen settled = 2 consecutive small frames differing < threshold (spanning at least calm_s), after
+    min_s; give up at max_s."""
 
-    def __init__(self, min_s=0.3, max_s=4.0, thresh=0.005):
-        self.min_s, self.max_s, self.thresh = min_s, max_s, thresh
+    def __init__(self, min_s=0.3, max_s=4.0, thresh=0.005, calm_s=0.0):
+        self.min_s, self.max_s, self.thresh, self.calm_s = min_s, max_s, thresh, calm_s
+        self.t_still = 0.0              # when the frame that the calm started with was fed
         self.t0 = 0.0
         self.prev: np.ndarray | None = None
         self.calm = 0
@@ -197,11 +204,13 @@ class Settler:
 
     def feed(self, frame: np.ndarray, now: float | None = None) -> bool:
         now = time.monotonic() if now is None else now
-        if self.prev is not None:
-            self.calm = self.calm + 1 if diff_fraction(self.prev, frame) < self.thresh else 0
+        if self.prev is not None and diff_fraction(self.prev, frame) < self.thresh:
+            self.calm += 1
+        else:
+            self.calm, self.t_still = 0, now
         self.prev = frame
         el = now - self.t0
-        return (el >= self.min_s and self.calm >= 2) or el >= self.max_s
+        return (el >= self.min_s and self.calm >= 2 and now - self.t_still >= self.calm_s) or el >= self.max_s
 
     def changed_since_baseline(self, frame: np.ndarray, thresh: float = 0.02) -> bool:
         if self.baseline is None:
@@ -212,12 +221,82 @@ class Settler:
 def diff_fraction(a: np.ndarray, b: np.ndarray) -> float:
     if a.shape != b.shape:
         return 1.0
-    return float(np.mean(np.abs(a.astype(np.int16) - b.astype(np.int16)) > 18))
+    import numpy as np
+    return float(np.count_nonzero(np.maximum(a, b) - np.minimum(a, b) > 18) / a.size) if a.size else 0.0
 
 
 def small_gray(bgra: bytes, w: int, h: int, step: int = 8) -> np.ndarray:
+    import numpy as np
     arr = np.frombuffer(bgra, dtype=np.uint8).reshape(h, w, 4)[::step, ::step, :3]
-    return (arr.mean(axis=2)).astype(np.uint8)
+    return (arr.sum(axis=2, dtype=np.uint16) // 3).astype(np.uint8)
+
+
+_grab = threading.local()
+
+
+def grab_small(left: int, top: int, width: int, height: int) -> np.ndarray:
+    """small_gray of a screen rectangle (physical px). Keeps one grabber per thread; safe off the GUI thread
+    on Windows."""
+    if sys.platform != "win32":
+        from . import screen
+        img = screen.grab_rect(left, top, width, height)
+        return small_gray(img.tobytes("raw", "BGRX"), img.width, img.height)
+    import mss
+    sct = getattr(_grab, "sct", None)
+    if sct is None:
+        sct = _grab.sct = getattr(mss, "MSS", mss.mss)()
+    try:
+        raw = sct.grab({"left": int(left), "top": int(top), "width": int(width), "height": int(height)})
+    except Exception:
+        _grab.sct = None            # e.g. the display changed or the PC was locked: start afresh next time
+        raise
+    return small_gray(raw.raw, raw.width, raw.height)
+
+
+class AsyncFrames:
+    """Small frames for a Settler without blocking the caller: poll() returns the newest finished frame as
+    (frame, time it was taken), or None, and starts the next grab in the background."""
+
+    def __init__(self, grab=grab_small):
+        self._do = grab
+        self._lock = threading.Lock()
+        self._gen = 0
+        self._job = None                # bounds being grabbed
+        self._out = None
+        self._wake = threading.Event()
+        self._thread = None
+
+    def poll(self, bounds: tuple[int, int, int, int]):
+        with self._lock:
+            out, self._out = self._out, None
+            if self._job is None:
+                self._job = (self._gen, bounds)
+                if self._thread is None:         # one lasting thread, so its grabber is reused
+                    self._thread = threading.Thread(target=self._loop, daemon=True, name="frames")
+                    self._thread.start()
+                self._wake.set()
+        return out
+
+    def reset(self):
+        """Forget frames taken before now (call it together with Settler.start)."""
+        with self._lock:
+            self._gen += 1
+            self._out = None
+
+    def _loop(self):
+        while True:
+            self._wake.wait()
+            self._wake.clear()
+            gen, bounds = self._job
+            t, frame = time.monotonic(), None
+            try:
+                frame = self._do(*bounds)
+            except Exception:  # noqa: BLE001
+                pass
+            with self._lock:
+                self._job = None
+                if frame is not None and gen == self._gen:
+                    self._out = (frame, t)
 
 
 _COMMANDS = {

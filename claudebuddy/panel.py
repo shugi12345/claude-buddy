@@ -6,7 +6,8 @@ import re
 import time
 
 from PySide6.QtCore import QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QGuiApplication, QKeyEvent, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import (QColor, QCursor, QGuiApplication, QKeyEvent, QPainter, QPainterPath, QPixmap,
+                           QTextBlockFormat, QTextCharFormat, QTextCursor, QTextDocument)
 from PySide6.QtWidgets import (QCheckBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
                                QPushButton, QSizeGrip, QTextBrowser, QVBoxLayout, QWidget)
 
@@ -91,7 +92,11 @@ class Panel(QWidget):
         self.streaming = ""
         self._drag: QPoint | None = None
         self._busy_since = 0.0
-        self._render_pending = False
+        self._stale = False                     # something changed while the chat was hidden
+        self._drawn: list[str] = []             # html of the finished blocks now in the view...
+        self._drawn_live = ""                   # ...and of the answer still being written
+        self._live_at = 0                       # where that one starts in the document
+        self._html: dict[tuple, str] = {}       # message -> its html
         self.resize(settings.panel_width, settings.panel_height)
         self.setMinimumSize(340, 300)
         self.setWindowOpacity(settings.panel_opacity)
@@ -125,6 +130,7 @@ class Panel(QWidget):
         self.view = QTextBrowser()
         self.view.setOpenExternalLinks(True)
         self.view.setFrameShape(QFrame.NoFrame)
+        self.view.document().setUndoRedoEnabled(False)
         self.view.document().setDefaultStyleSheet(
             "a { color: #e39a7c; } code { background: #2c2825; color: #f0c9b6; } "
             "pre { background: #161412; color: #e7dfd8; padding: 8px; } "
@@ -199,7 +205,7 @@ class Panel(QWidget):
         self._timer.timeout.connect(self._tick)
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
-        self._render_timer.setInterval(60)
+        self._render_timer.setInterval(40)
         self._render_timer.timeout.connect(self.render)
         self.has_shot = False
         self.set_welcome()
@@ -216,13 +222,15 @@ class Panel(QWidget):
     def showEvent(self, e):  # noqa: N802
         super().showEvent(e)
         winutil.exclude_from_capture(int(self.winId()))
-
+        if self._stale:
+            self.render()
 
     def set_hotkey_hint(self, text: str):
         self.hint.setText(text)
 
     def set_welcome(self):
         s = self.settings
+        self._stale, self._drawn, self._drawn_live = False, [], ""
         self.view.setMarkdown(WELCOME.format(ask=s.hotkey_ask or "(no hotkey)", region=s.hotkey_region or "-",
                                              voice=s.hotkey_voice or "-", clear=s.hotkey_clear or "-"))
 
@@ -268,7 +276,7 @@ class Panel(QWidget):
     # ------------------------------------------------------------- transcript
     def add_user(self, text: str, with_shot: bool):
         self.messages.append({"role": "user", "text": text, "shot": with_shot})
-        self.render()
+        self.render(to_end=True)
 
     def begin_answer(self, kind: str = "answer"):
         self.streaming = ""
@@ -277,7 +285,9 @@ class Panel(QWidget):
 
     def append_delta(self, chunk: str):
         self.streaming += chunk
-        if not self._render_timer.isActive():
+        if not self.isVisible():
+            self._stale = True                   # drawn when the chat is opened
+        elif not self._render_timer.isActive():
             self._render_timer.start()
 
     def end_answer(self, full: str, note: str = "", kind: str = "answer"):
@@ -322,22 +332,89 @@ class Panel(QWidget):
         return ""
 
 
-    def render(self):
+    def render(self, to_end: bool = False):
         """Chat as clear blocks: your message, then Buddy's reply labelled with what it did, in short
-        paragraphs; steps and status lines on their own rows. (No blinking cursor: it made text jump.)"""
-        sb = self.view.verticalScrollBar()
-        at_bottom = sb.value() >= sb.maximum() - 30
-        blocks = [_block(m) for m in self.messages]
+        paragraphs; steps and status lines on their own rows. (No blinking cursor: it made text jump.)
+
+        Only what's new is put into the view (rebuilding a long chat for every few words made it crawl), and
+        nothing while the chat is hidden. If you scrolled up to read, it stays where you are."""
+        if not self.isVisible():
+            self._stale = True
+            return
+        self._stale = False
+        self._render_timer.stop()
+        done = self._blocks()
         live = visible_text(self.streaming) if self.streaming else ""
         if live:
-            blocks.append(_block({"role": "assistant", "text": live, "kind": getattr(self, "stream_kind", "answer"),
-                                  "live": True}))
-        if not blocks:
+            live = _block({"role": "assistant", "text": live, "kind": getattr(self, "stream_kind", "answer")})
+        if not done and not live:
             self.set_welcome()
             return
-        self.view.setHtml(f'<body style="{BODY}">' + "".join(blocks) + "</body>")
-        if at_bottom or self.streaming:
-            sb.setValue(sb.maximum())
+        if done == self._drawn and live == self._drawn_live:
+            return
+        sb = self.view.verticalScrollBar()
+        at, at_bottom = sb.value(), to_end or sb.value() >= sb.maximum() - 30
+        n = len(self._drawn)
+        self.view.setUpdatesEnabled(False)
+        try:
+            if n and done[:n] == self._drawn:
+                if self._drawn_live:
+                    self._cut_live()
+                for b in done[n:]:
+                    self._add_html(b)
+            else:
+                self.view.setHtml(_page("".join(done)))
+            self._drawn, self._drawn_live = done, ""
+            if live:
+                if done:
+                    c = QTextCursor(self.view.document())
+                    c.movePosition(QTextCursor.End)
+                    self._live_at, self._live_fmt = c.position(), (c.blockFormat(), c.blockCharFormat())
+                    self._add_html(live)
+                    self._drawn_live = live
+                else:                            # nothing before it: no need to be clever
+                    self.view.setHtml(_page(live))
+        finally:
+            self.view.setUpdatesEnabled(True)
+        lay = self.view.document().documentLayout()      # Qt sizes long chats bit by bit: get the real height now,
+        lay.documentSizeChanged.emit(lay.documentSize())  # or "the bottom" is a guess and jumps a moment later
+        sb.setValue(sb.maximum() if at_bottom else at)
+
+    def _blocks(self) -> list[str]:
+        """The html of every message (worked out once each)."""
+        old, new, out = self._html, {}, []
+        for m in self.messages:
+            key = (m["role"], m.get("text", ""), m.get("kind"), m.get("note"), m.get("n"))
+            h = new[key] = new.get(key) or old.get(key) or _block(m)
+            out.append(h)
+        self._html = new
+        return out
+
+    def _add_html(self, block: str):
+        """Append one block, looking exactly as if the whole chat had been set at once."""
+        c = QTextCursor(self.view.document())
+        c.movePosition(QTextCursor.End)
+        c.beginEditBlock()
+        if block.startswith("<table"):
+            c.insertHtml(_page(block))
+        else:
+            c.insertBlock(QTextBlockFormat(), QTextCharFormat())
+            start = c.position()
+            c.insertHtml(_page(block))
+            tmp = QTextDocument()                # inserting drops the first paragraph's spacing: put it back
+            tmp.setHtml(_page(block))
+            c.setPosition(start)
+            c.setBlockFormat(tmp.firstBlock().blockFormat())
+        c.endEditBlock()
+
+    def _cut_live(self):
+        """Take the half-written answer out again (it's always the last block)."""
+        c = QTextCursor(self.view.document())
+        c.setPosition(self._live_at)
+        c.movePosition(QTextCursor.End, QTextCursor.KeepAnchor)
+        c.removeSelectedText()
+        c.setBlockFormat(self._live_fmt[0])      # (the line before it takes on the removed text's spacing)
+        c.setBlockCharFormat(self._live_fmt[1])
 
     # ------------------------------------------------------------- state
     def set_busy(self, busy: bool):
@@ -404,6 +481,10 @@ KIND_LABEL = {"answer": "Answer", "explain": "Explained with a sketch", "guide":
               "do": "Doing it", "region": "About the area you picked"}
 
 
+def _page(body: str) -> str:
+    return f'<body style="{BODY}">{body}</body>'
+
+
 def _esc(t: str) -> str:
     t = html.escape(t)
     return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
@@ -427,6 +508,9 @@ def paragraphs(text: str, per: int = 2) -> list[str]:
     return out
 
 
+LTR = ' dir="ltr"'          # said outright: Qt otherwise carries a Hebrew paragraph's direction on
+
+
 def _dir(t: str) -> str:
     return ' dir="rtl" align="right"' if _rtl(t) else ""
 
@@ -443,16 +527,16 @@ def _block(m: dict) -> str:
         paras = "".join(f'<p{_dir(p)} style="margin:0 0 8px 0; line-height:140%;">{_esc(p)}</p>'
                         for p in paragraphs(text))
         note = f'<p style="color:#9d9189; font-size:12px; margin:0;">{_esc(m["note"])}</p>' if m.get("note") else ""
-        return (f'<div style="margin-top:12px;"><span style="color:#d97757; font-weight:600;">✳ Buddy</span>'
+        return (f'<div{LTR} style="margin-top:12px;"><span style="color:#d97757; font-weight:600;">✳ Buddy</span>'
                 f'<span style="color:#8d827a; font-size:12px;">  ·  {label}</span></div>'
                 f'<div style="margin-top:4px;">{paras}{note}</div>')
     if role == "error":
         return (f'<table width="100%" cellspacing="0" cellpadding="0" style="margin-top:10px;"><tr>'
                 f'<td bgcolor="#4a2420" style="padding:8px 12px; color:#ffd9d2;">⚠  {_esc(text)}</td></tr></table>')
     if role == "step":
-        return (f'<div style="margin:6px 0 0 4px; color:#f0c9b6;">'
+        return (f'<div{_dir(text) or LTR} style="margin:6px 0 0 4px; color:#f0c9b6;">'
                 f'<span style="color:#d97757; font-weight:600;">Step {m.get("n", "")}</span>  {_esc(text)}</div>')
-    return f'<div style="margin-top:8px; color:#a99d94; font-size:12px;">{_esc(text)}</div>'
+    return f'<div{_dir(text) or LTR} style="margin-top:8px; color:#a99d94; font-size:12px;">{_esc(text)}</div>'
 
 
 def make_icon_pixmap(size: int = 64, busy: bool = False) -> QPixmap:

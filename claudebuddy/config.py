@@ -33,7 +33,7 @@ class Settings:
     snap_to_ui: bool = True                   # snap pointers to real UI elements (UI Automation)
     speak_answers: bool = True                # talk out loud (v2 is voice-first)
     ptt_combo: str = "Ctrl+Win" if os.name == "nt" else "Ctrl+Super"   # hold to talk
-    voice_en: str = "en-US-AvaMultilingualNeural"
+    voice_en: str = "en-US-AvaNeural"
     voice_he: str = "he-IL-HilaNeural"
     speech_rate: int = 5                      # percent faster/slower than normal
     captions: bool = True
@@ -64,7 +64,7 @@ class Settings:
     panel_opacity: float = 0.97
     extra_instructions: str = ""
     first_run_done: bool = False
-    settings_rev: int = 2                     # bumped when a default changes for everyone
+    settings_rev: int = 3                     # bumped when a default changes for everyone
 
     @classmethod
     def load(cls) -> "Settings":
@@ -87,6 +87,10 @@ class Settings:
         if s.settings_rev < 2:
             s.buddy_always = False             # rev 2: the cursor shows only when it's needed
             s.settings_rev = 2
+        if s.settings_rev < 3:
+            if s.voice_en == "en-US-AvaMultilingualNeural":
+                s.voice_en = "en-US-AvaNeural"     # rev 3: same speaker, starts talking 2-3x sooner
+            s.settings_rev = 3
         if s.model not in MODELS and not s.model.startswith("claude-"):
             s.model = "sonnet"
         s.max_image_edge = max(512, min(2576, s.max_image_edge))

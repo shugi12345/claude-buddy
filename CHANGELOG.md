@@ -1,7 +1,14 @@
 # Changelog
 
-## Unreleased
+## 1.2.0 - 2026-12-25
 
+- Much faster voice: starts after the first clause, uses the quicker version of the same Ava voice (the Multilingual one is still in Settings), no gaps between sentences.
+- Bad internet: slow requests are retried in parallel, the built-in voice steps in, answers resume after a drop, captions say when the connection is slow, screenshots upload smaller.
+- The mic, screenshots and uploads no longer freeze the interface; the screenshot is taken while your words are recognised.
+- Speech recognition is faster and starts without internet.
+- Smooth sketches and chat, and Buddy no longer slows down the mouse.
+- "Do it for me": faster looking, opening and waiting; choosing from a drop-down works in more apps.
+- Tests: `python tests/run_all.py` (add `--live` for real clicks in a test window).
 - **New README** with GIFs recorded from the app: sketching, tables, follow-along zoom and a step-by-step
   guide, plus a gallery of everything the sketch tab can draw. `tools/make_media.py` re-records them.
 - The sketch tab picks its diagram direction from its real size when you've resized it or made it big.

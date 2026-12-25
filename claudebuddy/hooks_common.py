@@ -40,13 +40,14 @@ class PttMachine:
         self.active = False
         self.t0 = 0.0
         self.chord_broken = False
+        self.combo_vks = set().union(*combo)
 
     def _satisfied(self) -> bool:
         return all(self.down & part for part in self.combo)
 
     def key(self, vk: int, is_down: bool, t: float) -> str | None:
         """Returns 'press' | 'release' | 'tap' | 'cancel' | None."""
-        combo_vks = set().union(*self.combo)
+        combo_vks = self.combo_vks
         if is_down:
             if vk in self.down:
                 return None     # auto-repeat

@@ -12,8 +12,8 @@ import subprocess
 import threading
 import time
 
-from .stepwatch import Settler, small_gray
-from .uia_tree import _uia, top_windows, window_process, window_rect, window_title
+from .stepwatch import Settler, grab_small
+from .uia_tree import _uia, is_timeout, top_windows, window_process, window_rect, window_title
 
 log = logging.getLogger(__name__)
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -61,6 +61,20 @@ EXTENDED = {0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x5B, 0x
 
 class ActError(Exception):
     pass
+
+
+BUSY = "that app isn't responding right now - wait a bit, then look again"
+BROWSERS = {"chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "zen", "librewolf", "chromium"}
+
+
+def wait_until(cond, max_s: float, step: float = 0.02) -> bool:
+    """Poll cond() until it's true or max_s passed."""
+    end = time.monotonic() + max_s
+    while not cond():
+        if time.monotonic() >= end:
+            return False
+        time.sleep(step)
+    return True
 
 
 # ------------------------------------------------------------------ low-level input
@@ -177,19 +191,18 @@ def focus_window(hwnd) -> bool:
     # Windows only lets the foreground app hand focus over; a quick Alt tap makes us eligible.
     _send([_key_input(0x12, False), _key_input(0x12, True)])
     user32.SetForegroundWindow(hwnd)
-    for _ in range(20):
-        if user32.GetForegroundWindow() == hwnd:
-            return True
-        time.sleep(0.02)
+    if wait_until(lambda: user32.GetForegroundWindow() == hwnd, 0.4, 0.01):
+        return True
     fg = user32.GetForegroundWindow()
+    if user32.IsHungAppWindow(hwnd) or user32.IsHungAppWindow(fg):
+        return False                    # the calls below would wait for the hung app
     cur = kernel32.GetCurrentThreadId()
     tid = user32.GetWindowThreadProcessId(fg, None)
     user32.AttachThreadInput(cur, tid, True)
     user32.BringWindowToTop(hwnd)
     user32.SetForegroundWindow(hwnd)
     user32.AttachThreadInput(cur, tid, False)
-    time.sleep(0.05)
-    return user32.GetForegroundWindow() == hwnd
+    return wait_until(lambda: user32.GetForegroundWindow() == hwnd, 0.05, 0.01)
 
 
 def find_window(text: str, own_pids=()):
@@ -226,6 +239,8 @@ def is_elevated_window(hwnd) -> bool:
 # ------------------------------------------------------------------ apps
 _apps: dict[str, str] = {}
 _apps_ready = threading.Event()
+_apps_lock = threading.Lock()
+_apps_thread = None
 
 
 def _load_apps():
@@ -242,13 +257,25 @@ def _load_apps():
     _apps_ready.set()
 
 
-threading.Thread(target=_load_apps, daemon=True).start()
+def load_apps():
+    """Start reading the list of installed apps in the background (once)."""
+    global _apps_thread
+    with _apps_lock:
+        if _apps_thread is None:
+            _apps_thread = threading.Thread(target=_load_apps, daemon=True)
+            _apps_thread.start()
 
 
 def open_target(target: str, own_pids=()) -> str:
     """App name, file/folder path, URL or ms-settings: URI. Returns a short description."""
     t = target.strip().strip('"')
     before = {h for h, _, _ in top_windows(30, own_pids)}
+    fg0 = user32.GetForegroundWindow()
+    title0 = window_title(fg0)
+    web = bool(re.match(r"^https?:", t, re.I))
+    keys = {re.sub(r"[^a-z0-9]", "", t.lower().split("\\")[-1].split("/")[-1].split(".")[0])[:12]}
+    if t.lower().startswith("ms-settings:"):
+        keys = {"systemsettings", "settings"}
     if re.match(r"^[a-z][a-z0-9+.-]*:", t, re.I) and not re.match(r"^[a-z]:\\", t, re.I):
         os.startfile(t)
         how = f"opened {t}"
@@ -256,6 +283,7 @@ def open_target(target: str, own_pids=()) -> str:
         os.startfile(os.path.expandvars(os.path.expanduser(t)))
         how = f"opened {t}"
     else:
+        load_apps()
         _apps_ready.wait(8)
         low = t.lower()
         cands = [n for n in _apps if n == low] or [n for n in _apps if n.startswith(low)] or \
@@ -272,46 +300,47 @@ def open_target(target: str, own_pids=()) -> str:
             press_keys("enter")
             how = f"searched Start for '{t}' and pressed Enter"
     # wait for a new window - or for the app's existing window (single-window apps reuse it) - in front
-    fg0 = user32.GetForegroundWindow()
-    key = re.sub(r"[^a-z0-9]", "", t.lower().split("\\")[-1].split("/")[-1].split(".")[0])[:12]
-    for _ in range(50):
-        time.sleep(0.1)
+    keys.discard("")
+    t0, nudged = time.monotonic(), False
+    while True:
+        time.sleep(0.03)
+        el = time.monotonic() - t0
+        if el > 5:
+            break
         fg = user32.GetForegroundWindow()
         title = window_title(fg)
         if not title:
             continue
         if fg not in before:
             return how + f'; window "{title[:60]}" is in front'
-        if _ == 15 and key:                 # an existing window Windows wouldn't bring forward: do it
-            h = find_window(t if not os.path.sep in t else key, own_pids)
+        if el > 1.6 and keys and not nudged:    # an existing window Windows wouldn't bring forward: do it
+            nudged = True
+            h = find_window(t if not os.path.sep in t else min(keys, key=len), own_pids)
             if h and h != fg:
                 focus_window(h)
                 continue
         proc = re.sub(r"[^a-z0-9]", "", window_process(fg).lower())
-        if (fg != fg0 or _ >= 4) and key and (key in proc or key in re.sub(r"[^a-z0-9]", "", title.lower())):
+        name_now = re.sub(r"[^a-z0-9]", "", title.lower())
+        if (fg != fg0 or el > 0.5) and any(k in proc or k in name_now for k in keys) or \
+                web and proc in BROWSERS and (fg != fg0 or title != title0):
             return how + f'; its window "{title[:60]}" is in front'
     return how + " (no new window appeared yet)"
 
 
 # ------------------------------------------------------------------ settle
 def wait_settle(hwnd=None, min_s=0.15, max_s=3.0) -> float:
-    import mss
     t0 = time.monotonic()
-    st = Settler(min_s=min_s, max_s=max_s, thresh=0.004)
+    st = Settler(min_s=min_s, max_s=max_s, thresh=0.004, calm_s=0.1)
     st.start()
-    with mss.mss() as sct:
-        while True:
-            h = hwnd or user32.GetForegroundWindow()
-            l, t, r, b = window_rect(h)
-            if r - l < 10 or b - t < 10:
-                time.sleep(0.05)
-                if time.monotonic() - t0 > max_s:
-                    break
-                continue
-            raw = sct.grab({"left": l, "top": t, "width": r - l, "height": b - t})
-            if st.feed(small_gray(raw.bgra, raw.width, raw.height)):
+    while True:
+        h = hwnd or user32.GetForegroundWindow()
+        l, t, r, b = window_rect(h)
+        if r - l < 10 or b - t < 10:
+            if time.monotonic() - t0 > max_s:
                 break
-            time.sleep(0.05)
+        elif st.feed(grab_small(l, t, r - l, b - t)):
+            break
+        time.sleep(0.03)
     return time.monotonic() - t0
 
 
@@ -326,7 +355,9 @@ def element_alive_rect(node):
         return rect
     except ActError:
         raise
-    except Exception:
+    except Exception as e:
+        if is_timeout(e):
+            raise ActError(BUSY) from None
         raise ActError(f"{node.id} is gone (the screen changed) - look again") from None
 
 
@@ -352,7 +383,9 @@ def hit_test_ok(node, x, y) -> bool:
         r = under.CurrentBoundingRectangle
         nr = node.elem.CurrentBoundingRectangle
         return r.left >= nr.left - 2 and r.top >= nr.top - 2 and r.right <= nr.right + 2 and r.bottom <= nr.bottom + 2
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        if is_timeout(e):
+            raise ActError(BUSY) from None      # can't tell what's there: don't click blindly
         return True
 
 
@@ -381,7 +414,9 @@ def click_element(node, button="left", double=False, prefer="mouse") -> str:
                     ec = pat.QueryInterface(m.IUIAutomationExpandCollapsePattern)
                     (ec.Collapse if ec.CurrentExpandCollapseState == 1 else ec.Expand)()
                 return f"{how}d (it was covered, so used its {how} action)"
-            except Exception:  # noqa: BLE001
+            except Exception as ex:  # noqa: BLE001
+                if is_timeout(ex):              # it got the action but is still busy (e.g. opened a dialog):
+                    return f"used its {how} action; the app is still busy with it"      # never do it twice
                 continue
     mouse_click(x, y, button, double)
     return "clicked (it may be covered by another window)"
@@ -406,8 +441,9 @@ def set_text(node, text: str, replace: bool = True) -> str:
                     vp.SetValue(text)
                     # some apps only react to real keystrokes; nudge with End so listeners see activity
                     return "set"
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as ex:  # noqa: BLE001
+            if is_timeout(ex):
+                raise ActError(BUSY) from None
     if replace:
         press_keys("ctrl+a")
         press_keys("delete")

@@ -7,8 +7,8 @@ from __future__ import annotations
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QTimer
 
-OUT_MS = 240
-IN_MS = 180
+OUT_MS = 190
+IN_MS = 140
 
 
 def _anim(w) -> QPropertyAnimation:
@@ -16,9 +16,26 @@ def _anim(w) -> QPropertyAnimation:
     if a is None:
         a = QPropertyAnimation(w, b"windowOpacity", w)
         a.setEasingCurve(QEasingCurve.InOutQuad)
+        a.finished.connect(lambda: _finish(w, w._fade_token))      # connected once, for good
         w._fade_anim = a
         w._fade_token = 0
     return a
+
+
+def _finish(w, tok: int):
+    """A fade-out reached its end (or its time is up). Does nothing after a fade-in or a cancel."""
+    if not fading(w) or w._fade_token != tok:
+        return
+    w._fading_out = False
+    fn, w._fade_then = getattr(w, "_fade_then", None), None
+    try:
+        w._fade_anim.stop()
+        w.hide()
+        w.setWindowOpacity(1.0)
+    except RuntimeError:             # the window was deleted meanwhile
+        pass
+    if fn:
+        fn()
 
 
 def fading(w) -> bool:
@@ -31,11 +48,11 @@ def fade_out(w, ms: int = OUT_MS, then=None):
         if then:
             then()
         return
-    a = _anim(w)
-    if getattr(w, "_fading_out", False):
+    if fading(w):
         if then:
             w._fade_then = then
         return
+    a = _anim(w)
     a.stop()
     w._fade_token += 1
     tok = w._fade_token
@@ -44,29 +61,14 @@ def fade_out(w, ms: int = OUT_MS, then=None):
     a.setDuration(ms)
     a.setStartValue(w.windowOpacity())
     a.setEndValue(0.0)
-
-    def done():
-        if getattr(w, "_fade_token", 0) != tok:
-            return
-        w._fading_out = False
-        w.hide()
-        w.setWindowOpacity(1.0)
-        fn, w._fade_then = getattr(w, "_fade_then", None), None
-        if fn:
-            fn()
-    try:
-        a.finished.disconnect()
-    except (RuntimeError, TypeError):
-        pass
-    a.finished.connect(done)
     a.start()
     # belt and braces: if the animation never finishes (window destroyed/hidden elsewhere), still finish
-    QTimer.singleShot(ms + 400, done)
+    QTimer.singleShot(ms + 400, lambda: _finish(w, tok))
 
 
 def cancel(w):
     """Stop a running fade-out and make the window fully visible again (something new is being shown)."""
-    if getattr(w, "_fading_out", False):
+    if fading(w):
         _anim(w).stop()
         w._fade_token += 1
         w._fading_out = False
@@ -84,8 +86,4 @@ def fade_in(w, ms: int = IN_MS, target: float = 1.0):
     a.setDuration(ms)
     a.setStartValue(w.windowOpacity())
     a.setEndValue(target)
-    try:
-        a.finished.disconnect()
-    except (RuntimeError, TypeError):
-        pass
     a.start()

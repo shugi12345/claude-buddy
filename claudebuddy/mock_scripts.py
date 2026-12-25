@@ -39,6 +39,10 @@ Nice, I saw that. Now click the spot in the upper left.
 ]
 
 
+def slow_connection(text: str) -> bool:
+    return bool(re.search(r"\b(slow|bad) internet\b", text, re.I))
+
+
 def reply(text: str, guide_step: int) -> tuple[str, int]:
     m = re.search(r"Screenshot screen 1: (\d+)x(\d+)", text)
     w, h = (int(m.group(1)), int(m.group(2))) if m else (1430, 804)

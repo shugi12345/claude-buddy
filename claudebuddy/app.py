@@ -14,6 +14,7 @@ import sys
 import threading
 import time
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import QObject, QPointF, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QGuiApplication, QIcon
@@ -39,10 +40,11 @@ from .protocol import Command, Speech, StreamParser, clean_speech
 from .settings_dialog import SettingsDialog
 from .speech import SpeechOut
 from .stepbar import StepBar
-from .stepwatch import Settler, StepWatch, Target, small_gray, voice_command
+from .stepwatch import AsyncFrames, Settler, StepWatch, Target, grab_small, voice_command
 from .stt import Transcriber
 
 log = logging.getLogger("claudebuddy")
+_pool = ThreadPoolExecutor(2, thread_name_prefix="screens")
 _USER = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
 INSTANCE_KEY = "ClaudeBuddy2-" + _USER
 V1_KEY = "ClaudeBuddy-" + _USER
@@ -71,6 +73,10 @@ def _close_v1():
         log.warning("couldn't close v1: %s", e)
 INSTALL_URL = "https://docs.claude.com/en/docs/claude-code/setup"
 MAX_GUIDE_STEPS = 25
+NUDGE = "Still with me? Do the highlighted step, or say next, or stop."
+GUIDE_STOP = "Okay, stopping the guide."
+LOST = "I lost my connection to Claude. Ask again and I'll reconnect."
+FIXED_LINES = [NUDGE, GUIDE_STOP, LOST]        # spoken instantly, even offline
 
 
 def setup_logging():
@@ -104,10 +110,32 @@ class Bridge(QObject):
     auth = Signal(dict)
     resolved = Signal(object)        # dict: target resolution for @point/@step
     stt_ready = Signal(bool)
+    mic_failed = Signal(str)
+    screens = Signal(int, object)    # ask token, Screens
 
 
+# After a step's click, wait this long with no more clicks/keys before looking at the result. A plain click may
+# be the first half of a double click (Windows allows 0.5 s between them); the other endings are unambiguous.
+GUIDE_QUIET_S = 0.65
+GUIDE_QUIET_SURE_S = 0.4
 
-GUIDE_QUIET_S = 0.9      # after a step's click, wait this long with no more clicks/keys before looking
+
+class Screens:
+    """What was on screen when the user finished asking: the window's title and, unless private, screenshots."""
+
+    def __init__(self, s: Settings, want: bool = True):
+        self.title = active_window_title()
+        self.infos, self.shots, self.jpegs = [], {}, []
+        self.private = bool(s.privacy_guard and re.search(s.privacy_patterns, self.title, re.I))
+        if self.private:
+            log.info("privacy guard: no screenshot (%s)", self.title)
+        elif want:
+            try:
+                self.infos, self.shots = capture.capture_screens(s.max_image_edge)
+                self.jpegs = [sh.b64() for sh in self.shots.values()]
+            except Exception as e:  # noqa: BLE001
+                log.warning("capture failed: %s", e)
+
 
 class Guide:
     def __init__(self):
@@ -166,9 +194,12 @@ class App(QObject):
         self.br.auth.connect(self._on_auth)
         self.br.resolved.connect(self._on_resolved)
         self.br.stt_ready.connect(self._on_stt_ready)
+        self.br.mic_failed.connect(self._on_mic_failed)
+        self.br.screens.connect(self._on_screens)
 
         self.claude_path = find_claude(self.s.claude_path)
         self.logged_in = mock
+        self.auth_known = mock                 # until then we assume the last sign-in still holds
         self.session: ClaudeSession | None = None
         self.parser = StreamParser()
         self.turn = 0
@@ -178,12 +209,16 @@ class App(QObject):
         self.turn_had_step = False
         self.turn_text = ""
         self.pending: tuple | None = None
+        self.asking: tuple | None = None       # question waiting for its screenshot
+        self.ask_token = 0
+        self.early = None                      # screenshot started when the talk keys were released
         self.shots: dict[int, capture.Shot] = {}
         self.last_turn_at = 0.0
         self.listening = False
         self.guide = Guide()
         self.watch = StepWatch()
-        self.settler = Settler()
+        self.settler = Settler(calm_s=0.2)
+        self.frames = AsyncFrames()
 
         # parts
         self.buddy = Buddy(self.s)
@@ -234,7 +269,7 @@ class App(QObject):
         self.level_timer.setInterval(33)
         self.level_timer.timeout.connect(self._feed_level)
         self.settle_timer = QTimer(self)
-        self.settle_timer.setInterval(100 if screen.fast() else 600)
+        self.settle_timer.setInterval(50 if screen.fast() else 600)
         self.settle_timer.timeout.connect(self._settle_tick)
         self.watch_timer = QTimer(self)
         self.watch_timer.setInterval(5000)
@@ -252,6 +287,7 @@ class App(QObject):
             self.panel.sign_in.connect(lambda: webbrowser.open(INSTALL_URL))
         else:
             self.panel.sign_in.connect(self.sign_in)
+            self._new_session()                # starts Claude Code now; it sends nothing until you ask
             self._check_auth()
         if not self.s.first_run_done:
             self.s.first_run_done = True
@@ -266,6 +302,7 @@ class App(QObject):
         p.auto_shot.setChecked(True)
         p.input.setPlaceholderText(f"Type here, or hold {self.s.ptt_combo} and talk")
         p.send.connect(lambda t: self.ask(t, detect_lang(t), via="text"))
+        p.input.textChanged.connect(self._typing)
         p.stop.connect(self.stop_all)
         p.new_chat.connect(self.new_topic)
         p.open_settings.connect(self.open_settings)
@@ -341,6 +378,7 @@ class App(QObject):
         if ok:
             log.info("speech recognition ready (%s)", self.stt.device)
             self.speech.warm()
+            self.speech.prefetch(FIXED_LINES)
         else:
             self._error("Voice recognition couldn't start: " + self.stt.error[:200] +
                         " You can still type in the chat window.")
@@ -351,6 +389,7 @@ class App(QObject):
 
     def _on_auth(self, st: dict):
         log.info("auth: %s", {k: st.get(k) for k in ("loggedIn", "authMethod", "subscriptionType", "error")})
+        known, self.auth_known = self.auth_known, True
         if not st.get("loggedIn"):
             self.logged_in = False
             self.panel.show_banner("Sign Claude Code in with your Claude membership (one time).", "Sign in")
@@ -362,11 +401,11 @@ class App(QObject):
             self.panel.hide_banner()
         was = self.logged_in
         self.logged_in = True
-        if not was:
+        if not was and (known or self.session is None):      # just signed in: start over with the new account
             self._new_session()
         if not self.hands.claude_path:
             self.hands.claude_path = self.claude_path or ""
-        QTimer.singleShot(4000, self.hands.prewarm)
+        QTimer.singleShot(1500, self.hands.prewarm)
 
     def sign_in(self):
         if not self.claude_path:
@@ -386,7 +425,9 @@ class App(QObject):
         self.session.finished.connect(self._on_finished)
         self.session.failed.connect(self._on_failed)
         self.session.rate_limit.connect(self._on_rate_limit)
-        if self.logged_in:
+        self.session.stalled.connect(self._on_stalled)
+        self.session.retrying.connect(self._on_retrying)
+        if self.logged_in or not self.auth_known:
             try:
                 self.session.start()
             except Exception as e:  # noqa: BLE001
@@ -395,22 +436,60 @@ class App(QObject):
     def new_topic(self):
         self.stop_all()
         self._guide_end(quiet=True)
+        self.pending = None
+        self.tray.setIcon(self.icon)
         self.panel.clear_chat()
-        self._new_session()
+        self._fresh_conversation()
+
+    def _fresh_conversation(self):
+        if self.session:
+            self.session.reset()               # (the next one starts right away, so asking stays quick)
+        else:
+            self._new_session()
+        self.last_turn_at = 0.0
+
+    def _idle_too_long(self) -> bool:
+        return bool(self.last_turn_at) and time.time() - self.last_turn_at > self.s.idle_reset_minutes * 60 \
+            and not self.guide.active and not self.canvas.is_open and not self._answering()
+
+    def _on_stalled(self, secs: float):
+        log.info("nothing from Claude for %.0f s", secs)
+        if self._answering() or self._hands_running():
+            self.buddy.caption("האינטרנט איטי, עוד רגע…" if _is_he(self) else
+                               "Slow connection, still working on it…", 8)
+
+    def _on_retrying(self, attempt: int, msg: str):
+        log.info("retry %d: %s", attempt, msg)
+        if attempt > 1:                        # the first one usually recovers in half a second
+            self.buddy.caption(msg, 8)
+
+    def _typing(self):
+        """A question is being typed: get the connections ready meanwhile."""
+        if self.panel.input.toPlainText().strip():
+            self.speech.warm()
+            self._start_session()
+
+    def _start_session(self):
+        if self.session and not self.mock and (self.logged_in or not self.auth_known):
+            try:
+                self.session.start()           # does nothing if it's running
+            except Exception as e:  # noqa: BLE001
+                log.warning("couldn't start claude: %s", e)
 
     # ================================================================ push-to-talk
     def _on_ptt(self, act: str):
         if act == "press":
+            take = self.recorder.arm()
+            self.listening = True
+            self.buddy.set_state("listening")        # instant feedback; the rest may take a moment
             winutil.probe_cursor()
             self._barge_in()
+            threading.Thread(target=self._open_mic, args=(self.s.mic_name, take), daemon=True).start()
             self.speech.warm()
+            self.stt.wake()
+            self._start_session()
             if not self.stt.ready.is_set():
                 self.buddy.caption("Still getting my ears ready (first start downloads the speech model)…", 4)
-            if not self.recorder.start(self.s.mic_name):
-                self._error(self.recorder.error)
-                return
-            self.listening = True
-            self.buddy.set_state("listening")
             self.level_timer.start()
         elif act == "release":
             if not self.listening:
@@ -431,13 +510,32 @@ class App(QObject):
                 else:
                     self.panel.show_near_cursor()
 
+    def _open_mic(self, name: str, take):
+        """Worker thread: a Bluetooth headset can take over a second to open."""
+        if not self.recorder.start(name, take) and self.recorder.error:
+            self.br.mic_failed.emit(self.recorder.error)
+
+    def _on_mic_failed(self, msg: str):
+        if self.listening:
+            self.listening = False
+            self.level_timer.stop()
+        self._error(msg)
+
     def _feed_level(self):
         self.buddy.level = self.recorder.level
 
     def _transcribe_worker(self):
+        # The screenshot is taken while the words are being recognised, so it costs no extra time - and it
+        # shows the screen as it was when the user finished asking.
+        self.early = None
+        if capture.can_capture_off_gui() and not self.hands.active:
+            self.early = _pool.submit(Screens, self.s)
         audio = self.recorder.stop(tail=0.25)
         if self.recorder.lost and len(audio) < 16000 * 0.5:
             self.br.stt_error.emit("The microphone disconnected while you were talking. Try again.")
+            return
+        if self.recorder.late:
+            self.br.stt_error.emit("The microphone wasn't ready yet. Hold the keys a moment longer.")
             return
         try:
             hint = self.guide.step.get("text", "") if self.guide.active else ""
@@ -470,11 +568,22 @@ class App(QObject):
                 return
         self.ask(text, lang or detect_lang(text), via="voice")
 
+    def _answering(self) -> bool:
+        return self.asking is not None or bool(self.session and self.session.busy)
+
+    def _interrupt(self):
+        """Stop the answer being prepared or written, if any."""
+        if self.asking is not None:             # not sent yet: just forget it
+            self.asking = self.pending = None
+            self.tray.setIcon(self.icon)
+            self.panel.end_answer("(stopped)", kind="answer")
+        elif self.session and self.session.busy:
+            self.session.interrupt()
+
     def _barge_in(self):
         """New push-to-talk interrupts whatever Buddy is doing (but keeps a diagram / guide in place)."""
         self.speech.stop()
-        if self.session and self.session.busy:
-            self.session.interrupt()
+        self._interrupt()
         if not self.guide.active:
             self.overlay.clear()
         self.buddy.release()
@@ -483,15 +592,14 @@ class App(QObject):
     def _on_shake(self):
         """Shake the mouse = dismiss everything: stops speech, any answer being written and any task Buddy
         is doing, and clears the drawings, the sketch tab, the guide and the captions."""
-        showing = (self.speech.busy() or (self.session and self.session.busy) or self._hands_running()
+        showing = (self.speech.busy() or self._answering() or self._hands_running()
                    or self.overlay.active or self.canvas.is_open or self.guide.active
                    or self.stepbar.isVisible() or self.buddy.cap.isVisible())
         if not showing:
             return
         log.info("shake: dismissing everything")
         self.speech.stop()
-        if self.session and self.session.busy:
-            self.session.interrupt()
+        self._interrupt()
         if self._hands_running():
             self.hands_stop("shake")
         self._guide_end(quiet=True)
@@ -535,6 +643,8 @@ class App(QObject):
         h.finished.connect(self._hands_finished)
         h.failed.connect(self._on_failed)
         h.rate_limit.connect(self._on_rate_limit)
+        h.stalled.connect(self._on_stalled)
+        h.retrying.connect(self._on_retrying)
         self.drivebar.pause.connect(lambda: self.hands.pause("button"))
         self.drivebar.resume.connect(self.hands.resume)
         self.drivebar.stop.connect(lambda: self.hands_stop("button"))
@@ -687,7 +797,7 @@ class App(QObject):
             self.hands_voice = False
             self.buddy.caption("Press Esc again to stop the task.", 2)
             return
-        busy = (self.session and self.session.busy) or self.canvas.is_open or self.guide.active \
+        busy = self._answering() or self.canvas.is_open or self.guide.active \
             or self.overlay.active
         if busy:
             self.stop_all()
@@ -696,8 +806,7 @@ class App(QObject):
     def stop_all(self):
         self.speech.stop()
         self.hands_stop("stop all")
-        if self.session and self.session.busy:
-            self.session.interrupt()
+        self._interrupt()
         self._clear_visuals()
         self.buddy.set_state("idle")
 
@@ -708,59 +817,25 @@ class App(QObject):
         self.buddy.fade_caption()
 
     # ================================================================ asking Claude
-    def _capture_screens(self) -> tuple[list[dict], dict[int, capture.Shot]]:
-        cx, cy = winutil.cursor_pos()
-        mons = winutil.monitors()
-        mons.sort(key=lambda m: 0 if (m["left"] <= cx < m["left"] + m["width"] and
-                                      m["top"] <= cy < m["top"] + m["height"]) else 1)
-        infos, shots = [], {}
-        for i, m in enumerate(mons[:3], 1):
-            edge = self.s.max_image_edge if i == 1 else 1024
-            sh = capture.grab(m["left"], m["top"], m["width"], m["height"], edge, m["device"])
-            shots[i] = sh
-            cur = None
-            if i == 1:
-                ix, iy = sh.from_phys(cx, cy)
-                cur = (int(ix), int(iy))
-            infos.append({"n": i, "w": sh.img_w, "h": sh.img_h, "primary": i == 1, "cursor": cur})
-        return infos, shots
-
     def ask(self, question: str, lang: str, via: str = "voice", internal: bool = False):
         if not self.claude_path and not self.mock:
             self._error("Claude Code isn't installed yet.")
             return
-        if not self.logged_in:
+        if not self.logged_in and self.auth_known:
             self._error("Sign in to Claude first (button in the chat window).")
             self.panel.show_near_cursor()
             self._check_auth()
             return
         if self.session is None:
             self._new_session()
-        if self.session.busy:
+        if self._answering():
             self.pending = (question, lang, via, internal)
             return
-        idle_for = time.time() - self.last_turn_at
-        if self.last_turn_at and idle_for > self.s.idle_reset_minutes * 60 and not self.guide.active \
-                and not self.canvas.is_open:
-            log.info("idle %.0fs: starting a fresh conversation", idle_for)
-            self._new_session()
-        title = active_window_title()
-        ctx = {"window": title[:120], "lang": lang, "via": via, "guide": self.guide.summary()}
-        infos, shots = [], {}
-        private = self.s.privacy_guard and re.search(self.s.privacy_patterns, title, re.I)
-        want_screen = via != "text" or self.panel.auto_shot.isChecked()
-        if private:
-            ctx["privacy"] = True
-            log.info("privacy guard: no screenshot (%s)", title)
-        elif want_screen:
-            try:
-                infos, shots = self._capture_screens()
-            except Exception as e:  # noqa: BLE001
-                log.warning("capture failed: %s", e)
+        early, self.early = self.early, None
+        if self._idle_too_long():
+            log.info("idle: starting a fresh conversation")
+            self._fresh_conversation()
         self.turn_lang = lang
-        text = turn_text(question, infos, ctx)
-        if shots:
-            self.shots = shots
         self.turn += 1
         self.parser = StreamParser()
         self.turn_mode = "guide" if self.guide.active else "answer"
@@ -769,12 +844,33 @@ class App(QObject):
         self.speech.begin_turn()
         self.buddy.set_state("thinking")
         self.tray.setIcon(self.icon_busy)
+        want = via != "text" or self.panel.auto_shot.isChecked()
         if not internal:
-            self.panel.add_user(question, bool(shots))
+            self.panel.add_user(question, want)
         self.panel.begin_answer(self.turn_mode)
         self.last_turn_at = time.time()
+        self.asking = (question, lang, via)
+        self.ask_token += 1
+        token = self.ask_token
+        if not capture.can_capture_off_gui():
+            self._on_screens(token, Screens(self.s, want))
+            return
+        job = early if early is not None and via == "voice" else _pool.submit(Screens, self.s, want)
+        job.add_done_callback(lambda j: self.br.screens.emit(token, j.result()))
+
+    def _on_screens(self, token: int, scr: Screens):
+        """The screenshot is ready: send the question with it."""
+        if token != self.ask_token or self.asking is None:
+            return                              # interrupted meanwhile
+        (question, lang, via), self.asking = self.asking, None
+        ctx = {"window": scr.title[:120], "lang": lang, "via": via, "guide": self.guide.summary()}
+        if scr.private:
+            ctx["privacy"] = True
+        text = turn_text(question, scr.infos, ctx)
+        if scr.shots:
+            self.shots = scr.shots
         try:
-            self.session.ask(text, images=[s.b64() for s in shots.values()])
+            self.session.ask(text, images=scr.jpegs)
         except Exception as e:  # noqa: BLE001
             log.exception("ask failed")
             self._on_failed("error", str(e))
@@ -799,18 +895,24 @@ class App(QObject):
                     self.turn_had_step = True        # (a step to show, or the guide's own ending)
                 if e.name == "do":
                     self.pending_do = e.args if isinstance(e.args, dict) else {"task": str(e.args)}
+                    if self.s.do_mode:
+                        self.hands.prepare(simple=bool(self.pending_do.get("simple")))
                     continue
                 self.speech.add_command(e)
 
     def _on_finished(self, full: str, info: dict):
-        self._dispatch(self.parser.flush())
+        cut = bool(info.get("interrupted"))         # by the user (or @done): don't act on what's left of it
+        if cut:
+            self.pending_do = None
+        else:
+            self._dispatch(self.parser.flush())
         if self.parser.errors:
             log.info("protocol issues: %s", self.parser.errors)
         self.speech.end_turn()
         self.tray.setIcon(self.icon)
         self.panel.end_answer(self.turn_text.strip(), kind=self.turn_mode)
         log.info("turn %d done (%s) in %s ms", self.turn, self.turn_mode, info.get("duration_ms"))
-        if (self.turn_mode == "guide" and self.guide.active and not self.turn_had_step
+        if (not cut and self.turn_mode == "guide" and self.guide.active and not self.turn_had_step
                 and not self.guide.waiting and not self.guide.settling
                 and not (self.pending and self.pending[2] == "guide")):
             # No next step and no @done: nothing is left to show, so close the guide instead of leaving
@@ -836,7 +938,7 @@ class App(QObject):
         elif kind == "limit":
             self._error(f"You've hit your Claude usage limit. {msg}")
         elif kind == "crash":
-            self._error("I lost my connection to Claude. Ask again and I'll reconnect.")
+            self._error(LOST)
         else:
             self._error(msg[:300])
         if self.pending:
@@ -876,7 +978,7 @@ class App(QObject):
         if t and "release" in t and "voice" not in t:
             t["voice"] = time.monotonic()
             r = t["release"]
-            log.info("timing: heard %.2fs, first words from Claude %.2fs, voice starts %.2fs after you let go",
+            log.info("timing: heard %.2fs, first words from Claude %.2fs, answer shown/spoken %.2fs after you let go",
                      t.get("heard", r) - r, t.get("first_text", r) - r, t["voice"] - r)
         if self.buddy.state != "listening":
             self.buddy.set_state("speaking")
@@ -886,7 +988,7 @@ class App(QObject):
             self.buddy.caption(text)
 
     def _on_turn_spoken(self, turn: int):
-        if self.listening:
+        if self.listening or self.buddy.state == "transcribing":
             return
         self.buddy.set_state("idle")
         if self.canvas.is_open:
@@ -905,6 +1007,9 @@ class App(QObject):
                 if mode == "explain":
                     self._open_canvas()
                 elif mode == "guide":
+                    self.buddy.wake()
+                    if self.s.refine_pointing and not self.mock:
+                        refine.prewarm(self.claude_path)
                     if not self.guide.active:
                         self.guide.active, self.guide.count, self.guide.goal = True, 0, ""
                     self.canvas.close_canvas()
@@ -954,10 +1059,9 @@ class App(QObject):
 
     def _canvas_closed(self):
         self.buddy.release()
-        if self.turn_mode == "explain" and (self.session and self.session.busy or self.speech.q.qsize()):
+        if self.turn_mode == "explain" and (self._answering() or self.speech.q.qsize()):
             self.speech.stop()
-            if self.session and self.session.busy:
-                self.session.interrupt()
+            self._interrupt()
             self.buddy.set_state("idle")
 
     def _replay(self):
@@ -1030,7 +1134,7 @@ class App(QObject):
             self.guide.waiting = True
             self.hooks.set_mouse_watch(self.watch.needs_mouse())
             self.hooks.watch_keys = self.watch.needs_keys()
-            self.settler.baseline = self._frame()
+            self._grab_baseline()
             log.info("guide step %s armed: %s %s snapped=%s", step.get("n"), step.get("action"), step.get("text"),
                      bool(rect))
 
@@ -1120,47 +1224,78 @@ class App(QObject):
             self.speech.stop()
         self.stepbar.set_text("Nice - checking what happened…" if reason in ("hit", "next") else "One moment…")
         self.buddy.set_state("thinking")
-        self.settler.start(baseline=self.settler.baseline)
+        self._settle_again()
         self.settle_timer.start()
 
     def _start_off_target(self, x: int, y: int):
         g = self.guide
         g.settling = "off"
         g.last_input = time.monotonic()
-        try:
-            name = ""
-            if getattr(snap, "auto", None):
-                with snap.auto.UIAutomationInitializerInThread(debug=False):
-                    c = snap.auto.ControlFromPoint(x, y)
-                    name = (c.Name or c.ControlTypeName or "")[:60] if c else ""
-            g.off_extra = f"\"{name}\"" if name else "somewhere else"
-        except Exception:  # noqa: BLE001
-            g.off_extra = "somewhere else"
-        self.settler.start(baseline=self.settler.baseline)
+        g.off_extra = "somewhere else"
+
+        def work(token=g.token):
+            name = snap.name_at(x, y)[:60]
+            if name and g.token == token:
+                g.off_extra = f'"{name}"'
+        threading.Thread(target=work, daemon=True).start()
+        self._settle_again()
         self.settle_timer.start()
 
-    def _frame(self):
+    def _frame_bounds(self) -> tuple:
         b = self.guide.screen_bounds
+        if not b:
+            m = winutil.monitor_at(*winutil.cursor_pos())
+            b = (m["left"], m["top"], m["width"], m["height"])
+        return b
+
+    def _next_frame(self):
+        """(small picture of the guide's screen, when it was taken), or None if there's no new one yet."""
         try:
-            if not b:
-                m = winutil.monitor_at(*winutil.cursor_pos())
-                b = (m["left"], m["top"], m["width"], m["height"])
-            img = screen.grab_rect(*b).convert("RGB")
-            return small_gray(img.tobytes("raw", "BGRX"), img.width, img.height)
+            if capture.can_capture_off_gui():
+                return self.frames.poll(self._frame_bounds())
+            return grab_small(*self._frame_bounds()), time.monotonic()
         except Exception:  # noqa: BLE001
             return None
+
+    def _grab_baseline(self):
+        """Remember how the screen looks before the user acts on this step."""
+        self.settler.baseline = None
+        token = self.guide.token
+
+        def work():
+            try:
+                f = grab_small(*self._frame_bounds())
+            except Exception:  # noqa: BLE001
+                return
+            if self.guide.token == token and self.guide.waiting:
+                self.settler.baseline = f
+        if capture.can_capture_off_gui():
+            _pool.submit(work)
+        else:
+            work()
+
+    def _settle_again(self):
+        self.settler.start(baseline=self.settler.baseline)
+        self.frames.reset()
+
+    def _quiet_needed(self) -> float:
+        g = self.guide
+        sure = g.settling in ("next", "skip", "look") or \
+            g.settling == "hit" and g.step.get("action") in ("double_click", "key", "type")
+        return GUIDE_QUIET_SURE_S if sure else GUIDE_QUIET_S
 
     def _guide_more_input(self):
         """Another click/key while we wait: start waiting again so the screenshot shows the end result."""
         g = self.guide
         g.last_input = time.monotonic()
-        self.settler.start(baseline=self.settler.baseline)
+        self._settle_again()
 
     def _settle_tick(self):
-        f = self._frame()
-        if f is None or not self.settler.feed(f):
+        r = self._next_frame()
+        if r is None or not self.settler.feed(r[0], now=r[1]):
             return
-        if time.monotonic() - self.guide.last_input < GUIDE_QUIET_S:
+        f = r[0]
+        if time.monotonic() - self.guide.last_input < self._quiet_needed():
             return                           # you're still clicking/typing: wait for a quiet moment
         self.settle_timer.stop()
         self.hooks.set_mouse_watch(False)
@@ -1193,7 +1328,7 @@ class App(QObject):
         if not g.active:
             return
         if cmd == "stop":
-            self._guide_end(say="Okay, stopping the guide.")
+            self._guide_end(say=GUIDE_STOP)
         elif cmd == "repeat":
             self.speech.replay()
         elif cmd == "back":
@@ -1212,8 +1347,8 @@ class App(QObject):
         self.guide.done_turn = self.turn
         if self.pending and self.pending[2] == "guide":
             self.pending = None                 # no more guide follow-ups / screenshots
-        if self.session and self.session.busy:
-            self.session.interrupt()            # nothing more to explain after @done
+        if self._answering():
+            self._interrupt()                   # nothing more to explain after @done
         self.stepbar.show_step(0, "✓ Done" + (f" - {summary}" if summary else ""),
                                QGuiApplication.screenAt(QCursor.pos()))
         QTimer.singleShot(5000, lambda: None if self.guide.active else fade.fade_out(self.stepbar))
@@ -1240,11 +1375,14 @@ class App(QObject):
             self.speech.say(say)
 
     def _watch_tick(self):
+        if self.session and self._idle_too_long():
+            log.info("idle: next question starts a fresh conversation")
+            self._fresh_conversation()         # now, so that question doesn't wait for it
         if not self.guide.active or not self.guide.waiting:
             return
         r = self.watch.tick()
         if r == "nudge":
-            self.speech.say("Still with me? Do the highlighted step, or say next, or stop.")
+            self.speech.say(NUDGE)
         elif r == "expire":
             self._guide_end(quiet=True)
 
@@ -1291,6 +1429,7 @@ class App(QObject):
         if self.session:
             self.session.close()
         self.hands.close()
+        refine.close()
         self.overlay.clear()
         self.canvas.close_canvas()
         self.tray.hide()

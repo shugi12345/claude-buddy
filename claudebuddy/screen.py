@@ -13,11 +13,15 @@ import os
 import secrets
 import threading
 import time
+from typing import TYPE_CHECKING
 from urllib.parse import unquote, urlparse
 
 from PIL import Image
 
 from .plat import IS_LINUX, is_wayland
+
+if TYPE_CHECKING:
+    import numpy as np
 
 log = logging.getLogger(__name__)
 _lock = threading.Lock()
@@ -29,13 +33,34 @@ def fast() -> bool:
     return not (IS_LINUX and is_wayland())
 
 
+def _mss():
+    """A grabber for one use (creating it costs next to nothing, and it is tied to its thread and display)."""
+    import mss
+    return getattr(mss, "MSS", mss.mss)()       # mss.mss is deprecated in newer versions
+
+
+def _to_image(raw) -> Image.Image:
+    return Image.frombuffer("RGB", raw.size, raw.raw, "raw", "BGRX", 0, 1)
+
+
+def grab_small_gray(left: int, top: int, width: int, height: int, step: int = 8) -> np.ndarray:
+    """Every step-th pixel in gray, to notice changes: stepwatch.small_gray() without building an image first.
+    Any thread on Windows; the GUI thread on Linux."""
+    from .stepwatch import small_gray
+    if fast():
+        with _hidden_own(), _mss() as sct:
+            raw = sct.grab({"left": int(left), "top": int(top), "width": int(width), "height": int(height)})
+        return small_gray(raw.raw, raw.width, raw.height, step)
+    img = grab_rect(left, top, width, height)
+    return small_gray(img.tobytes("raw", "BGRX"), img.width, img.height, step)
+
+
 def grab_rect(left: int, top: int, width: int, height: int) -> Image.Image:
     """RGB image of a rectangle in physical/root pixels."""
     if fast():
-        import mss
-        with _hidden_own(), mss.mss() as sct:
+        with _hidden_own(), _mss() as sct:
             raw = sct.grab({"left": int(left), "top": int(top), "width": int(width), "height": int(height)})
-        return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+        return _to_image(raw)
     full = _portal_full()
     from ._winutil_linux import desktop_bounds
     bl, bt, bw, bh = desktop_bounds()
@@ -51,11 +76,10 @@ def grab_rect(left: int, top: int, width: int, height: int) -> Image.Image:
 def grab_all() -> tuple[Image.Image, tuple[int, int]]:
     """The whole desktop and its top-left in physical/root pixels."""
     if fast():
-        import mss
-        with _hidden_own(), mss.mss() as sct:
+        with _hidden_own(), _mss() as sct:
             m = sct.monitors[0]
             raw = sct.grab(m)
-        return Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX"), (m["left"], m["top"])
+        return _to_image(raw), (m["left"], m["top"])
     from ._winutil_linux import desktop_bounds
     bl, bt, bw, bh = desktop_bounds()
     return grab_rect(bl, bt, bw, bh), (bl, bt)

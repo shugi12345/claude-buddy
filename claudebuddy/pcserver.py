@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 import traceback
 
@@ -23,15 +24,18 @@ if IS_WIN:
     ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from claudebuddy import safety, screen  # noqa: E402
+from claudebuddy import safety  # noqa: E402
 from claudebuddy.config import APP_DIR  # noqa: E402
 
 if IS_WIN:
     from claudebuddy import executor as ex  # noqa: E402
-    from claudebuddy.uia_tree import Tree, window_rect  # noqa: E402
+    from claudebuddy.uia_tree import Tree, is_timeout, window_rect  # noqa: E402
 else:
     from claudebuddy import executor_linux as ex  # noqa: E402
     from claudebuddy.atspi_tree import Tree, window_rect  # noqa: E402
+
+    def is_timeout(e):
+        return False
 
 os.makedirs(APP_DIR, exist_ok=True)
 logging.basicConfig(filename=os.path.join(APP_DIR, "pcserver.log"), level=logging.INFO,
@@ -110,8 +114,15 @@ def t_look(args):
         hwnd = ex.find_window(win, OWN_PIDS)
         if not hwnd:
             return f'no open window matches "{win}"'
-        ex.focus_window(hwnd)
-        time.sleep(0.15)
+        if not IS_WIN:
+            ex.focus_window(hwnd)
+            time.sleep(0.15)
+        elif ex.foreground() != hwnd:
+            minimized = ctypes.windll.user32.IsIconic(hwnd)
+            ex.focus_window(hwnd)
+            time.sleep(0.05)
+            if minimized:                       # it has to draw itself again first
+                ex.wait_settle(max_s=0.6)
     return tree.look(hwnd, OWN_PIDS)
 
 
@@ -132,6 +143,8 @@ def t_read(args):
 
 def t_screenshot(args):
     from PIL import Image
+
+    from claudebuddy import screen
     region = args.get("region", "window")
     max_edge = min(1280, int(args.get("max_edge", 1024)))
     fg = ex.foreground()
@@ -172,9 +185,15 @@ def _node(ref, step_i):
     return n
 
 
-def _after(max_wait=3.0) -> str:
-    ex.wait_settle(max_s=max_wait)
-    return tree.changes(OWN_PIDS)
+def _after(max_wait=3.0, settled=False) -> str:
+    if not settled:
+        ex.wait_settle(max_s=max_wait)
+    try:
+        return tree.changes(OWN_PIDS)
+    except Exception as e:  # noqa: BLE001 - what was done must still be reported
+        if is_timeout(e):
+            return str(e)
+        raise
 
 
 def t_act(args):
@@ -182,6 +201,7 @@ def t_act(args):
     if isinstance(steps, dict):
         steps = [steps]
     done = []
+    settled = False
     t0 = time.perf_counter()
     prev = None
     for i, st in enumerate(steps, 1):
@@ -192,18 +212,21 @@ def t_act(args):
                 ex.wait_settle(min_s=0.12, max_s=1.2)   # let a new tab/field/dialog appear before typing
             done.append(_do_step(i, st))
             prev = st
+            settled = st.get("wait") == "settle" and len(st) == 1
         except Stop as s:
             return "\n".join(done + [str(s)])
         except ex.ActError as e:
+            settled = False
             done.append(f"{i}. FAILED: {e}")
             safety.log_action("fail", {"step": st, "error": str(e)})
             break
         except Exception as e:  # noqa: BLE001
+            settled = False
             log.error("step failed: %s", traceback.format_exc())
             done.append(f"{i}. FAILED: {e.__class__.__name__}: {e}")
             break
     took = time.perf_counter() - t0
-    changes = _after()
+    changes = _after(settled=settled)           # (a final "settle" step already waited)
     log.info("act %d steps in %.2fs", len(steps), took)
     return "\n".join(done) + "\n--- now:\n" + changes
 
@@ -256,9 +279,13 @@ def _do_step(i, st: dict) -> str:
             ex.type_text(text)
             how = "typed" if ok_field else "typed (no text field had focus - check it landed)"
             if ok_field:
-                time.sleep(0.08)
-                after = _focused_text()
                 tail = text.replace("\r", "").strip().split("\n")[-1][-20:]
+                end = time.monotonic() + 0.15
+                while True:                             # until the text shows up in the field
+                    time.sleep(0.02)
+                    after = _focused_text()
+                    if after is None or not tail or tail in after.replace("\r", "\n") or time.monotonic() > end:
+                        break
                 if after is not None and tail and tail not in after.replace("\r", "\n") and after != before:
                     how = f"typed, but the field now ends with: {after[-80:]!r} - fix it if wrong"
         safety.log_action("type", {"into": ref or "focus", "chars": len(text)})
@@ -298,12 +325,21 @@ def _do_step(i, st: dict) -> str:
         n = _node(st["select"], i)
         opt = str(st.get("option", ""))
         ex.click_element(n)
-        time.sleep(0.25)
-        hit = tree.find(opt, limit=1)
-        nid = hit.split(" ", 1)[0] if hit.startswith("e") else ""
+        _wait_expanded(n)
+        nid, end = "", time.monotonic() + 1.2
+        while not nid:                          # the list can take a moment to fill
+            hit = tree.find(opt, limit=1)
+            nid = hit.split(" ", 1)[0] if hit.startswith("e") else ""
+            if not nid and time.monotonic() > end:
+                break
+            if not nid:
+                time.sleep(0.1)
         if not nid:
             raise ex.ActError(f'option "{opt}" not found after opening {st["select"]}')
         ex.click_element(tree.get(nid), prefer="pattern")
+        if IS_WIN and _is_expanded(n) and not ex.wait_until(lambda: not _is_expanded(n), 0.25):
+            ex.click_element(tree.get(nid))     # some apps only highlight it and keep the list open: click it
+            ex.wait_until(lambda: not _is_expanded(n), 0.4)
         return f"{i}. chose \"{opt}\""
     if "wait" in st:
         w = st["wait"]
@@ -311,15 +347,32 @@ def _do_step(i, st: dict) -> str:
             time.sleep(min(10.0, float(w)))
             return f"{i}. waited {w}s"
         if isinstance(w, dict) and w.get("text"):
-            end = time.time() + float(w.get("timeout", 8))
-            while time.time() < end:
+            end = time.monotonic() + float(w.get("timeout", 8))
+            while time.monotonic() < end:
                 if not tree.find(str(w["text"]), limit=1).startswith("nothing"):
                     return f'{i}. "{w["text"]}" appeared'
-                time.sleep(0.3)
+                time.sleep(0.12)
             raise ex.ActError(f'"{w["text"]}" did not appear')
         took = ex.wait_settle(max_s=5)
         return f"{i}. settled after {took:.1f}s"
     raise ex.ActError(f"step {i}: unknown step {json.dumps(st)[:80]}")
+
+
+def _is_expanded(n) -> bool:
+    from claudebuddy.uia_tree import _uia
+    try:
+        return n.elem.GetCurrentPropertyValue(_uia()[1].UIA_ExpandCollapseExpandCollapseStatePropertyId) == 1
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _wait_expanded(n):
+    """After clicking a drop-down: go on once it says it's open, else after 0.25 s."""
+    if not IS_WIN:
+        time.sleep(0.25)
+        return
+    time.sleep(0.1)
+    ex.wait_until(lambda: _is_expanded(n), 0.15)
 
 
 def _focused():
@@ -329,15 +382,26 @@ def _focused():
     ia, m = _uia()
     try:
         return ia.GetFocusedElement(), m
-    except Exception:  # noqa: BLE001
+    except Exception as e:  # noqa: BLE001
+        if is_timeout(e):
+            raise
         return None, m
 
 
+BUSY_EXTRA_S = 6.0          # an app that is still busy after a click gets this much longer
+
+
 def _wait_text_focus(max_s: float):
-    """Wait until keyboard focus is in something that takes text. -> (ok, name, is_password)"""
-    end = time.time() + max_s
+    """Wait until keyboard focus is in something that takes text. -> (ok, name, is_password)
+    If the app doesn't answer we can't rule out a password field, so nothing may be typed."""
+    end = time.monotonic() + max_s
+    term_since = 0.0                    # focus is in a terminal: it takes text but isn't a "field"
     while True:
-        el, m = _focused()
+        busy = term = False
+        try:
+            el, m = _focused()
+        except Exception:  # noqa: BLE001 - only a timeout gets here
+            el, m, busy = None, None, True
         if el is not None and not IS_WIN:
             if el.editable or el.password:
                 return True, el.name, el.password
@@ -348,15 +412,24 @@ def _wait_text_focus(max_s: float):
                 name = el.CurrentName or ""
                 if ct in (50004, 50030) or (ct == 50033 and el.GetCurrentPattern(m.UIA_ValuePatternId)):
                     return True, name, pw
-            except Exception:  # noqa: BLE001
-                pass
-        if time.time() > end:
+                term = ct == 50020 and not pw and bool(el.GetCurrentPattern(m.UIA_TextPatternId))
+            except Exception as e:  # noqa: BLE001
+                busy = is_timeout(e)
+        now = time.monotonic()
+        if busy and now > end + BUSY_EXTRA_S:
+            raise ex.ActError("the app isn't responding, so I can't tell where the text would go - try again "
+                              "in a moment")
+        term_since = (term_since or now) if term else 0.0
+        if now > end and not busy or term and now - term_since > 0.5:
             return False, "", False
-        time.sleep(0.08)
+        time.sleep(0.03)
 
 
 def _focused_text():
-    el, m = _focused()
+    try:
+        el, m = _focused()
+    except Exception:  # noqa: BLE001 - the app doesn't answer
+        return None
     if el is None:
         return None
     if not IS_WIN:
@@ -397,7 +470,8 @@ TOOLS = {
             '{"click":"e5"} {"double":"e5"} {"right_click":"e5"} {"hover":"e5"} {"click_xy":[x,y]} '
             '{"type":"text","into":"e2"} (adds at the cursor; "replace":true clears first; no into = focused field) {"key":"ctrl+s"} '
             '{"scroll":"down","on":"e3","amount":5} {"drag":["e1","e9"]} {"focus":"Notepad"} '
-            '{"open":"notepad|path|url"} {"select":"e7","option":"Dark"} {"wait":"settle"|1.5|{"text":"Saved"}}. '
+            '{"open":"notepad|path|url"} {"select":"e7","option":"Dark"} {"wait":"settle"|{"text":"Saved"}|1.5} '
+            '(settle and text go on as soon as it happens; seconds always take the full time). '
             'Add "risky":true to any step that sends, posts, deletes, buys or can\'t be undone.',
             {"steps": {"type": "array", "items": {"type": "object"}}}),
     "open": (t_open, "Open an app by name, a file/folder path, a URL or ms-settings: page, then see the result.",
@@ -445,6 +519,7 @@ def main():
     stdin = io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8")
     out = sys.stdout.buffer
     log.info("buddy-pc started (pid %s)", os.getpid())
+    warm = False
     for line in stdin:
         line = line.strip()
         if not line:
@@ -465,6 +540,22 @@ def main():
             resp = {"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32603, "message": str(e)}}
         out.write((json.dumps(resp, ensure_ascii=False) + "\n").encode("utf-8"))
         out.flush()
+        if not warm:                    # answered "initialize": now get the slow parts ready for the first tool
+            warm = True
+            threading.Thread(target=_warm_up, daemon=True).start()
+
+
+def _warm_up():
+    try:
+        if IS_WIN:
+            from claudebuddy.uia_tree import _uia
+            ex.load_apps()
+            _uia()
+        import mss  # noqa: F401
+        import numpy  # noqa: F401
+        import PIL.Image  # noqa: F401
+    except Exception:  # noqa: BLE001
+        log.warning("warm-up failed", exc_info=True)
 
 
 if __name__ == "__main__":

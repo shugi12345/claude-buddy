@@ -195,6 +195,8 @@ _u2.IsWindowVisible.argtypes = [wt.HWND]
 _u2.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 _u2.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(RECT)]
 _u2.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+_u2.GetWindow.argtypes = [wt.HWND, wt.UINT]
+_u2.GetWindow.restype = wt.HWND
 GA_ROOT = 2
 
 
@@ -212,6 +214,10 @@ def window_pid(hwnd: int) -> int:
     pid = wt.DWORD()
     _u2.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     return pid.value
+
+
+def window_owner(hwnd: int) -> int:
+    return int(_u2.GetWindow(hwnd, 4) or 0)         # GW_OWNER
 
 
 def window_state(hwnd: int):

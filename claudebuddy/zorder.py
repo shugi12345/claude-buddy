@@ -2,8 +2,8 @@
 
 Bottom to top: guide/task bars, the sketch tab, the on-screen drawings, the buddy cursor, captions.
 Windows asks for "raise me" through request(); the whole stack is re-applied in order (so a caption that
-follows the mouse is never hidden under a drawing), and refreshed every so often so other always-on-top
-apps (taskbar, Task Manager, games' overlays) don't end up above Buddy.
+follows the mouse is never hidden under a drawing), and refreshed every so often while any of them is
+visible, so other always-on-top apps (taskbar, Task Manager, games' overlays) don't end up above Buddy.
 """
 from __future__ import annotations
 
@@ -31,10 +31,9 @@ def register(rank: int, getter) -> None:
     _layers.append((rank, _seq, getter))
     _layers.sort(key=lambda x: (x[0], x[1]))
     if _timer is None:
-        _timer = QTimer()
+        _timer = QTimer()                    # runs only while something is on screen (see restack)
         _timer.setInterval(1500)
         _timer.timeout.connect(restack)
-        _timer.start()
 
 
 def _visible() -> list:
@@ -59,6 +58,8 @@ def restack() -> None:
     global _pending
     _pending = False
     ws = _visible()
+    if _timer is not None and bool(ws) != _timer.isActive():
+        _timer.start() if ws else _timer.stop()
     if not ws:
         return
     try:

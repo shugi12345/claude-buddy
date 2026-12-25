@@ -14,6 +14,9 @@ from . import fade, winutil, zorder
 ACCENT = QColor(217, 119, 87)
 SIZE = 64
 OFFSET = QPointF(18, 14)
+IDLE_MS = 150          # hidden: only a slow look at whether the app wants the cursor (keep_visible)
+STILL_MS = 33          # shown but nothing moves: watch the mouse
+RETURN_S = 0.38        # flying back to the mouse
 
 
 def _tool_flags():
@@ -96,6 +99,8 @@ class CaptionWindow(_Layer):
         self.opacity = 1.0
 
     def set_text(self, text: str):
+        if text.strip() == self.text and self.text:
+            return
         self.text = text.strip()
         fm = QFontMetricsF(self.font)
         r = fm.boundingRect(QRectF(0, 0, self.MAXW - 28, 2000), Qt.TextWordWrap, self.text)
@@ -132,11 +137,12 @@ class Buddy:
 
     def __init__(self, settings):
         self.s = settings
-        self.state = "hidden"
+        self.timer = QTimer()
+        self._state = "hidden"
         self.level = 0.0
         self.win = BuddyWindow(self)
         self.cap = CaptionWindow()
-        self.pos = QPointF(QCursor.pos()) + OFFSET
+        self.pos = self._idle_pos = QPointF(QCursor.pos()) + OFFSET
         self.fly_from: QPointF | None = None
         self.fly_to: QPointF | None = None     # logical coords of the target (tip of the cursor)
         self.fly_t0 = 0.0
@@ -147,14 +153,48 @@ class Buddy:
         self.cap_t0 = 0.0
         self.keep_visible = lambda: False      # app hook: guide / task running -> stay visible
         self._return_t0 = 0.0
+        self.wobble_t0 = 0.0
         self._last = time.monotonic()
+        self._painted: tuple | None = None     # what the cursor window shows, so it's only redrawn on change
+        self._painted_t = 0.0
+        self._cap_key: tuple | None = None
         zorder.register(zorder.CURSOR, lambda: self.win)
         zorder.register(zorder.CAPTION, lambda: self.cap)
-        self.timer = QTimer()
-        self.timer.setTimerType(Qt.PreciseTimer)
-        self.timer.setInterval(16)
+        self.timer.setTimerType(Qt.CoarseTimer)
+        self.timer.setInterval(IDLE_MS)
         self.timer.timeout.connect(self._tick)
         self.timer.start()
+
+    # ------------------------------------------------------------ pace
+    # The timer runs at the screen's own rate while something moves, slowly while it's just sitting there,
+    # and next to never while hidden. Anything that shows or moves the cursor calls wake().
+    @property
+    def state(self) -> str:
+        return self._state
+
+    @state.setter
+    def state(self, st: str):
+        self._state = st
+        self.wake()
+
+    def _set_pace(self, ms: int):
+        if self.timer.interval() != ms:
+            self.timer.setTimerType(Qt.PreciseTimer if ms < STILL_MS else Qt.CoarseTimer)
+            self.timer.setInterval(ms)
+
+    def _fast_ms(self) -> int:
+        scr = QGuiApplication.screenAt(self.pos.toPoint()) or QGuiApplication.primaryScreen()
+        hz = scr.refreshRate() if scr else 60.0
+        return max(7, min(16, int(1000 / hz))) if hz > 1 else 16
+
+    def wake(self):
+        """Something is about to show or move: leave the slow idle pace at once."""
+        if self.timer.interval() >= STILL_MS:
+            if self.timer.interval() >= IDLE_MS:
+                self._last = time.monotonic()
+                if self.pos is self._idle_pos:             # nobody moved it meanwhile: it's by the mouse
+                    self.pos = QPointF(QCursor.pos()) + OFFSET
+            self._set_pace(self._fast_ms())
 
     # ------------------------------------------------------------ API
     NEEDED = ("listening", "transcribing", "thinking")      # states that show the cursor by themselves
@@ -162,7 +202,7 @@ class Buddy:
     def needed(self) -> bool:
         """Show the cursor only when it adds something: you're talking, it's thinking, it's pointing at
         something, or a guide/task is running (or the user chose 'always')."""
-        returning = self._return_t0 and time.monotonic() - self._return_t0 < 0.55
+        returning = self._return_t0 and time.monotonic() - self._return_t0 < RETURN_S + 0.05
         return (self.s.buddy_always or self.state in self.NEEDED or self.fly_to is not None
                 or bool(returning) or self.keep_visible())
 
@@ -177,11 +217,12 @@ class Buddy:
             zorder.request()
 
     def fly(self, target: QPointF, pin: bool = False, hold: float = 2.5, fast: bool = False):
+        self.wake()
         self.fly_from = QPointF(self.pos)
         self.fly_to = QPointF(target)
         self.fly_t0 = time.monotonic()
         d = math.hypot(target.x() - self.pos.x(), target.y() - self.pos.y())
-        self.fly_dur = min(0.22, 0.08 + d / 9000) if fast else min(0.95, 0.35 + d / 2600)
+        self.fly_dur = min(0.22, 0.08 + d / 9000) if fast else min(0.68, 0.26 + d / 3900)
         self.pinned = pin
         self.hold_until = 0 if pin else time.monotonic() + self.fly_dur + hold
         self._show_win()
@@ -189,6 +230,7 @@ class Buddy:
 
     def wobble(self):
         self.wobble_t0 = time.monotonic()
+        self.wake()
 
     def hide_now(self):
         """Guide/task over: drop the pointer and hide the cursor straight away (unless 'always show')."""
@@ -202,10 +244,12 @@ class Buddy:
     def release(self):
         self.pinned = False
         self.hold_until = time.monotonic()
+        self.wake()
 
     def caption(self, text: str, secs: float | None = None):
         if not self.s.captions or not text.strip():
             return
+        self.wake()
         new = not self.cap.isVisible() or self.cap.opacity < 0.5
         self.cap.set_text(text)
         if new:
@@ -220,17 +264,20 @@ class Buddy:
     def hide_caption(self):
         self.cap.hide()
         self.cap.text = ""
+        self._cap_key = None
 
     def fade_caption(self):
         """Let the caption fade away (instead of vanishing)."""
         if self.cap.isVisible():
             self.cap_until = 0.0
+            self.wake()
 
     def _show_win(self):
         if fade.fading(self.win):
             fade.cancel(self.win)
         if not self.win.isVisible():
-            fade.fade_in(self.win, 140)
+            self._painted = None               # its old picture may be out of date
+            fade.fade_in(self.win, 110)
 
     def raise_all(self):
         zorder.request()
@@ -245,9 +292,38 @@ class Buddy:
     # ------------------------------------------------------------ animation
     def _tick(self):
         now = time.monotonic()
-        dt = min(0.1, max(0.001, now - self._last))
+        dt = min(0.25, max(0.001, now - self._last))
         self._last = now
-        mouse = QPointF(QCursor.pos()) + OFFSET
+        visible = self.needed()
+        cap = self.cap.isVisible()
+        if not visible and not cap:
+            if self.win.isVisible() and not fade.fading(self.win):
+                fade.fade_out(self.win)
+            self.pos = self._idle_pos = QPointF(QCursor.pos()) + OFFSET
+            self._set_pace(IDLE_MS)
+            return
+        if visible and not self.win.isVisible() and self.pos is self._idle_pos:
+            self.pos = QPointF(QCursor.pos()) + OFFSET         # the app wants it shown: start at the mouse
+        moving = self._move(now, dt)
+        if visible:
+            if not self.win.isVisible():
+                zorder.request()
+            self._show_win()
+            wx = 0.0
+            if self.wobble_t0 and now - self.wobble_t0 < 0.45:
+                k = now - self.wobble_t0
+                wx = math.sin(k * 60) * 9 * (1 - k / 0.45)
+                moving = True
+            self.win.move(int(self.pos.x() - 8 + wx), int(self.pos.y() - 6))
+            moving = self._repaint(now) or moving
+        elif self.win.isVisible() and not fade.fading(self.win):
+            fade.fade_out(self.win)
+        if cap:
+            moving = self._tick_caption(now, dt) or moving
+        self._set_pace(self._fast_ms() if moving else STILL_MS)
+
+    def _move(self, now: float, dt: float) -> bool:
+        """Flying to a target, flying back, or trailing the mouse. True while it's on the move."""
         if self.fly_to is not None:
             k = min(1.0, (now - self.fly_t0) / self.fly_dur)
             e = 1 - (1 - k) ** 3
@@ -258,38 +334,50 @@ class Buddy:
                 # fly back to the mouse
                 self.fly_from, self.fly_to = QPointF(self.pos), None
                 self._return_t0 = now
-        else:
-            r0 = getattr(self, "_return_t0", 0)
-            if r0 and now - r0 < 0.5:
-                k = (now - r0) / 0.5
-                self.pos = self.fly_from * (1 - k) + mouse * k
-            else:
-                k = 1 - 0.45 ** (dt / 0.016)           # same feel at any frame rate
-                self.pos = self.pos * (1 - k) + mouse * k
-        visible = self.needed()
-        if visible:
-            self._show_win()
-            wx = 0.0
-            w0 = getattr(self, "wobble_t0", 0)
-            if w0 and now - w0 < 0.45:
-                wx = math.sin((now - w0) * 60) * 9 * (1 - (now - w0) / 0.45)
-            self.win.move(int(self.pos.x() - 8 + wx), int(self.pos.y() - 6))
+                return True
+            return k < 1
+        mouse = QPointF(QCursor.pos()) + OFFSET
+        if self._return_t0 and now - self._return_t0 < RETURN_S:
+            k = (now - self._return_t0) / RETURN_S
+            k = 1 - (1 - k) ** 2
+            self.pos = self.fly_from * (1 - k) + mouse * k
+            return True
+        d = mouse - self.pos
+        if abs(d.x()) < 0.5 and abs(d.y()) < 0.5:
+            self.pos = mouse
+            return False
+        k = 1 - 0.45 ** (dt / 0.016)                       # same feel at any frame rate
+        self.pos = self.pos * (1 - k) + mouse * k
+        return True
+
+    def _repaint(self, now: float) -> bool:
+        """Redraw the cursor window only when it looks different. True while its picture is animated."""
+        animated = self._state in self.NEEDED
+        key = (self._state, round(self.level, 2) if self._state in ("speaking", "listening") else 0)
+        if (animated or key != self._painted) and now - self._painted_t >= 0.015:
+            self._painted, self._painted_t = key, now
             self.win.update()
-        elif self.win.isVisible() and not fade.fading(self.win):
-            fade.fade_out(self.win)
-        if self.cap.isVisible():
-            if now > self.cap_until:
-                self.cap.opacity -= dt / 0.25
-                if self.cap.opacity <= 0:
-                    self.hide_caption()
-                else:
-                    self.cap.update()
-            elif self.cap.opacity < 1:
-                self.cap.opacity = min(1.0, self.cap.opacity + dt / 0.15)
-                self.cap.update()
-            self._place_caption()
+        return animated or self._state == "speaking"
+
+    def _tick_caption(self, now: float, dt: float) -> bool:
+        cap, was = self.cap, self.cap.opacity
+        if now > self.cap_until:
+            cap.opacity -= dt / 0.2
+            if cap.opacity <= 0:
+                self.hide_caption()
+                return False
+        elif cap.opacity < 1:
+            cap.opacity = min(1.0, cap.opacity + dt / 0.12)
+        if cap.opacity != was:
+            cap.update()
+        self._place_caption()
+        return cap.opacity != was
 
     def _place_caption(self):
+        key = (int(self.pos.x()), int(self.pos.y()), self.cap.width(), self.cap.height())
+        if key == self._cap_key and self.cap.isVisible():
+            return
+        self._cap_key = key
         scr = QGuiApplication.screenAt(self.pos.toPoint()) or QGuiApplication.primaryScreen()
         g = scr.availableGeometry()
         x, y = self.pos.x() + 14, self.pos.y() + 40

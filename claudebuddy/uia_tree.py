@@ -24,17 +24,53 @@ user32 = ctypes.windll.user32
 _tls = threading.local()
 
 
-def _uia():
-    """Per-thread IUIAutomation + the comtypes module with the UIA constants."""
+user32.GetForegroundWindow.restype = ctypes.c_void_p
+
+CONNECT_MS, QUERY_MS = 2000, 6000       # one call into an app that doesn't answer gives up after this long
+HUNG_S = 10.0                           # a look keeps trying a busy app (e.g. one still starting) this long
+
+
+class NotResponding(RuntimeError):
+    pass
+
+
+def patient(fn):
+    """fn(), tried again while the app is too busy to answer, for up to HUNG_S."""
+    end = time.monotonic() + HUNG_S
+    while True:
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001
+            if not is_timeout(e):
+                raise
+            if time.monotonic() >= end:
+                raise NotResponding("that app isn't responding right now - wait a bit and look again, or tell "
+                                    "the user") from None
+
+
+def is_timeout(e: BaseException) -> bool:
+    """The app on the other side didn't answer in time (UIA_E_TIMEOUT)."""
+    return isinstance(e, NotResponding) or (getattr(e, "hresult", 0) or 0) & 0xFFFFFFFF == 0x80131505
+
+
+def _uia(connect_ms: int = CONNECT_MS, query_ms: int = QUERY_MS):
+    """Per-thread IUIAutomation + the comtypes module with the UIA constants. (The timeouts count for the
+    thread's first call.) CUIAutomation8 has timeouts; the older class waits as long as the app hangs."""
     if getattr(_tls, "ia", None) is None:
         import comtypes
+        import comtypes.client
         try:
             comtypes.CoInitializeEx(comtypes.COINIT_MULTITHREADED)
         except OSError:
             pass                     # this thread already has COM (main thread)
-        import uiautomation.uiautomation as ua
-        c = ua._AutomationClient.instance()
-        _tls.ia, _tls.mod = c.IUIAutomation, c.UIAutomationCore
+        m = comtypes.client.GetModule("UIAutomationCore.dll")
+        try:
+            ia = comtypes.client.CreateObject("{e22ad333-b25f-460c-83d0-0581107395c9}", interface=m.IUIAutomation2)
+            ia.ConnectionTimeout, ia.TransactionTimeout = connect_ms, query_ms
+        except Exception as e:  # noqa: BLE001 - Windows 7
+            log.warning("no UI Automation timeouts: %s", e)
+            ia = comtypes.client.CreateObject("{ff48dba4-60ef-4201-aa87-54103eef594e}", interface=m.IUIAutomation)
+        _tls.ia, _tls.mod = ia, m
     return _tls.ia, _tls.mod
 
 
@@ -49,6 +85,8 @@ ROLE = {50000: "btn", 50001: "cal", 50002: "chk", 50003: "combo", 50004: "edit",
 ACTIONABLE = {50000, 50002, 50003, 50004, 50005, 50007, 50011, 50013, 50015, 50016, 50019, 50024, 50029,
               50030, 50031, 50035}
 TEXTUAL = {50020, 50037, 50034}
+MAYBE = {50025, 50026, 50033}          # custom / group / pane: only if they can be toggled or selected
+KEEP = ACTIONABLE | TEXTUAL | MAYBE
 SKIP_ALWAYS = {50014, 50027, 50038, 50022, 50012}
 MAX_ITEMS = 160
 NAME_MAX = 48
@@ -161,6 +199,9 @@ class Tree:
 
     # ------------------------------------------------------------------ snapshot
     def _snapshot(self, hwnd) -> list[Node]:
+        return patient(lambda: self._query(hwnd))
+
+    def _query(self, hwnd) -> list[Node]:
         ia, m = _uia()
         root = ia.ElementFromHandle(hwnd)
         cr = ia.CreateCacheRequest()
@@ -172,7 +213,7 @@ class Tree:
                     m.UIA_IsTogglePatternAvailablePropertyId, m.UIA_IsSelectionItemPatternAvailablePropertyId,
                     m.UIA_IsExpandCollapsePatternAvailablePropertyId):
             cr.AddProperty(pid)
-        cr.TreeScope = 7
+        cr.TreeScope = 1            # just the element: FindAll already returns every descendant
         arr = root.FindAllBuildCache(4, ia.CreateTrueCondition(), cr)
         wl, wt_, wr, wb = window_rect(hwnd)
         nodes, counts = [], {}
@@ -189,15 +230,17 @@ class Tree:
                     continue
                 if rect[2] < wl or rect[0] > wr or rect[3] < wt_ or rect[1] > wb:
                     continue
+                if ct not in KEEP:
+                    continue
                 name = e.CachedName or ""
-                val = ""
-                if e.GetCachedPropertyValue(m.UIA_IsValuePatternAvailablePropertyId):
-                    val = str(e.GetCachedPropertyValue(m.UIA_ValueValuePropertyId) or "")
                 if ct not in ACTIONABLE and not (ct in TEXTUAL and name.strip()):
-                    if not (ct in (50025, 50026, 50033) and name.strip() and
+                    if not (ct in MAYBE and name.strip() and
                             (e.GetCachedPropertyValue(m.UIA_IsTogglePatternAvailablePropertyId) or
                              e.GetCachedPropertyValue(m.UIA_IsSelectionItemPatternAvailablePropertyId))):
                         continue
+                val = ""
+                if e.GetCachedPropertyValue(m.UIA_IsValuePatternAvailablePropertyId):
+                    val = str(e.GetCachedPropertyValue(m.UIA_ValueValuePropertyId) or "")
                 st = ""
                 if e.GetCachedPropertyValue(m.UIA_IsTogglePatternAvailablePropertyId):
                     tsv = e.GetCachedPropertyValue(m.UIA_ToggleToggleStatePropertyId)
@@ -205,7 +248,8 @@ class Tree:
                 elif e.GetCachedPropertyValue(m.UIA_IsSelectionItemPatternAvailablePropertyId) and \
                         e.GetCachedPropertyValue(m.UIA_SelectionItemIsSelectedPropertyId):
                     st = "*"
-                if e.GetCachedPropertyValue(m.UIA_IsExpandCollapsePatternAvailablePropertyId) and ct in (50003, 50011, 50024, 50031):
+                if ct in (50003, 50011, 50024, 50031) and \
+                        e.GetCachedPropertyValue(m.UIA_IsExpandCollapsePatternAvailablePropertyId):
                     ec = e.GetCachedPropertyValue(m.UIA_ExpandCollapseExpandCollapseStatePropertyId)
                     st += "[+]" if ec == 1 else ("[>]" if ec == 0 else "")
                 if ct in (50000, 50005, 50007, 50011, 50019) and not name.strip() and not val:
@@ -227,17 +271,18 @@ class Tree:
             except Exception:  # noqa: BLE001 - elements vanish while we read them
                 continue
         # drop text that just repeats an actionable element's name in the same spot
-        act_names = {(n.name, n.rect) for n in nodes if n.ctype in ACTIONABLE}
-        nodes = [n for n in nodes if not (n.ctype in TEXTUAL and any(n.name == a for a, r in act_names
-                                                                      if _inside(n.rect, r)))]
-        return nodes
+        act = {}
+        for n in nodes:
+            if n.ctype in ACTIONABLE:
+                act.setdefault(n.name, []).append(n.rect)
+        return [n for n in nodes if not (n.ctype in TEXTUAL and any(_inside(n.rect, r) for r in act.get(n.name, ())))]
 
     # ------------------------------------------------------------------ public
-    def look(self, hwnd=None, own_pids=()) -> str:
+    def look(self, hwnd=None, own_pids=(), _nodes=None) -> str:
         with self.lock:
             hwnd = hwnd or user32.GetForegroundWindow()
             t0 = time.perf_counter()
-            nodes = self._snapshot(hwnd)
+            nodes = self._snapshot(hwnd) if _nodes is None else _nodes
             dt = (time.perf_counter() - t0) * 1000
             self.last_hwnd = hwnd
             self.last_title = window_title(hwnd)
@@ -275,7 +320,7 @@ class Tree:
             total = max(1, len(old))
             if (len(added) + len(gone)) / total > 0.55 or len(added) > 60:
                 return ("The page changed a lot:\n" if title == self.last_title else
-                        f'Title is now "{title[:80]}":\n') + self.look(hwnd, own_pids)
+                        f'Title is now "{title[:80]}":\n') + self.look(hwnd, own_pids, nodes)
             out = []
             if title != self.last_title:
                 out.append(f'title: "{title[:80]}"')
@@ -298,12 +343,11 @@ class Tree:
         with self.lock:
             ia, m = _uia()
             hwnd = user32.GetForegroundWindow()
-            root = ia.ElementFromHandle(hwnd)
             cr = ia.CreateCacheRequest()
             for pid in (m.UIA_NamePropertyId, m.UIA_ControlTypePropertyId, m.UIA_BoundingRectanglePropertyId,
                         m.UIA_IsEnabledPropertyId, m.UIA_IsOffscreenPropertyId, m.UIA_AutomationIdPropertyId):
                 cr.AddProperty(pid)
-            arr = root.FindAllBuildCache(4, ia.CreateTrueCondition(), cr)
+            arr = patient(lambda: ia.ElementFromHandle(hwnd).FindAllBuildCache(4, ia.CreateTrueCondition(), cr))
             low = text.lower()
             hits = []
             for i in range(arr.Length):
